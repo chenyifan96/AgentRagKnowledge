@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 虚拟环境
+.venv/
+venv/
+
+# 可重建的索引（运行 src/build_index.py 生成）
+disney_index/
+
+# IDE / 编辑器
+.idea/
+.vscode/
+.cursorindexingignore
+
+# Jupyter
+.ipynb_checkpoints/
+
+# 本地工具
+.claude/
+.wucai/
+
+# 日志与杂项
+*.log
+.DS_Store

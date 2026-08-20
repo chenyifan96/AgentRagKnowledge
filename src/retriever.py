@@ -1,0 +1,217 @@
+# -*- coding: utf-8 -*-
+"""BM25 + FAISS 混合检索器 — 通过 RRF（Reciprocal Rank Fusion）融合两路召回"""
+
+import os
+import pickle
+import sys
+from typing import List, Tuple, Optional, Dict
+import jieba
+import numpy as np
+from rank_bm25 import BM25Okapi
+from langchain_core.documents import Document
+from langchain_community.vectorstores import FAISS
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from config import BM25_INDEX_PATH, HYBRID_TOP_K, RRF_K
+
+
+class BM25Retriever:
+    """BM25 关键词检索器，用 jieba 做中文分词"""
+
+    def __init__(self, docs: List[Document], tokenized_corpus: List[List[str]], bm25: BM25Okapi):
+        self.docs = docs
+        self.tokenized_corpus = tokenized_corpus
+        self.bm25 = bm25
+
+    @classmethod
+    def from_documents(cls, docs: List[Document]) -> "BM25Retriever":
+        tokenized = [list(jieba.cut(doc.page_content)) for doc in docs]
+        return cls(docs, tokenized, BM25Okapi(tokenized))
+
+    def search_with_ranks(self, query: str, k: int = HYBRID_TOP_K) -> List[Tuple[Document, float, int]]:
+        """返回 Top-k (Document, score, rank)，score 越高越相关"""
+        tokens = list(jieba.cut(query))
+        scores = self.bm25.get_scores(tokens)
+        top_indices = np.argsort(scores)[::-1][:k]
+        results = []
+        for rank, i in enumerate(top_indices, start=1):
+            results.append((self.docs[i], float(scores[i]), rank))
+        return results
+
+    def search(self, query: str, k: int = HYBRID_TOP_K) -> List[Tuple[Document, float]]:
+        results = self.search_with_ranks(query, k)
+        return [(doc, score) for doc, score, _ in results]
+
+
+def save_bm25(retriever: BM25Retriever, path: str = BM25_INDEX_PATH):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        pickle.dump({
+            "docs": retriever.docs,
+            "tokenized_corpus": retriever.tokenized_corpus,
+        }, f)
+
+
+def load_bm25(path: str = BM25_INDEX_PATH) -> Optional[BM25Retriever]:
+    if not os.path.exists(path):
+        return None
+    with open(path, "rb") as f:
+        data = pickle.load(f)
+    return BM25Retriever(data["docs"], data["tokenized_corpus"], BM25Okapi(data["tokenized_corpus"]))
+
+
+def rrf_merge(
+    faiss_results: List[Tuple[Document, float]],
+    bm25_results: List[Tuple[Document, float]],
+    k: int = RRF_K,
+) -> Tuple[List[Tuple[Document, float, float]], Dict[str, dict]]:
+    """Reciprocal Rank Fusion，合并两路检索结果。
+
+    faiss_results: [(doc, distance)]，距离越小越好
+    bm25_results: [(doc, score)]，分数越大越好
+
+    返回:
+        merged: [(doc, rrf_score, original_faiss_distance)]，按 RRF 分数降序
+        track: {doc_id: {"source_type": "FAISS+BM25"|"FAISS-only"|"BM25-only",
+                         "faiss_rank": int|None, "bm25_rank": int|None, "bm25_score": float|None}}
+    """
+    rrf_scores: dict = {}
+    faiss_dist_map: dict = {}
+    track: dict = {}
+
+    for rank, (doc, dist) in enumerate(faiss_results, start=1):
+        doc_id = doc.metadata.get("source", id(doc))
+        rrf_scores[doc_id] = rrf_scores.get(doc_id, 0) + 1 / (k + rank)
+        faiss_dist_map[doc_id] = dist
+        track[doc_id] = {"source_type": "FAISS-only", "faiss_rank": rank, "bm25_rank": None, "bm25_score": None}
+
+    for rank, (doc, score) in enumerate(bm25_results, start=1):
+        doc_id = doc.metadata.get("source", id(doc))
+        rrf_scores[doc_id] = rrf_scores.get(doc_id, 0) + 1 / (k + rank)
+        if doc_id in track:
+            track[doc_id]["source_type"] = "FAISS+BM25"
+            track[doc_id]["bm25_rank"] = rank
+            track[doc_id]["bm25_score"] = score
+        else:
+            track[doc_id] = {"source_type": "BM25-only", "faiss_rank": None, "bm25_rank": rank, "bm25_score": score}
+
+    doc_map = {}
+    for doc, _ in faiss_results:
+        doc_map[doc.metadata.get("source", id(doc))] = doc
+    for doc, _ in bm25_results:
+        key = doc.metadata.get("source", id(doc))
+        if key not in doc_map:
+            doc_map[key] = doc
+
+    merged = [
+        (doc_map[doc_id], score, faiss_dist_map.get(doc_id, float("inf")))
+        for doc_id, score in rrf_scores.items()
+        if doc_id in doc_map
+    ]
+    merged.sort(key=lambda x: x[1], reverse=True)
+    return merged, track
+
+
+def hybrid_search(
+    query: str,
+    query_vec: List[float],
+    faiss_store: FAISS,
+    bm25_retriever: Optional[BM25Retriever],
+    top_k: int = HYBRID_TOP_K,
+) -> List[dict]:
+    """混合检索入口：FAISS + BM25 → RRF 融合，返回统一结构。
+
+    返回格式: [{"doc": Document, "distance": float, "similarity": float,
+                "faiss_distance": float, "source_type": str,
+                "faiss_rank": int|None, "bm25_rank": int|None, "bm25_score": float|None}, ...]
+    """
+
+    # --- FAISS 检索 ---
+    faiss_docs_scores = faiss_store.similarity_search_with_score_by_vector(
+        query_vec, k=top_k
+    )
+
+    # --- BM25 检索 ---
+    if bm25_retriever:
+        bm25_docs_scores = bm25_retriever.search(query, k=top_k)
+    else:
+        bm25_docs_scores = []
+
+    # --- RRF 融合 ---
+    if bm25_docs_scores:
+        merged, track = rrf_merge(faiss_docs_scores, bm25_docs_scores)
+    else:
+        merged = [(doc, 1 / (1 + dist), dist) for doc, dist in faiss_docs_scores]
+        merged.sort(key=lambda x: x[1], reverse=True)
+        track = {
+            doc.metadata.get("source", id(doc)): {
+                "source_type": "FAISS-only", "faiss_rank": i, "bm25_rank": None, "bm25_score": None
+            }
+            for i, (doc, _) in enumerate(faiss_docs_scores, start=1)
+        }
+
+    # 统一成原有格式
+    results = []
+    for rank, (doc, rrf_score, faiss_dist) in enumerate(merged, start=1):
+        doc_id = doc.metadata.get("source", id(doc))
+        t = track.get(doc_id, {"source_type": "?", "faiss_rank": None, "bm25_rank": None, "bm25_score": None})
+        similarity = rrf_score
+        distance = 1 / similarity - 1 if similarity > 0 else float("inf")
+        results.append({
+            "doc": doc,
+            "distance": distance,
+            "similarity": similarity,
+            "faiss_distance": faiss_dist,
+            "source_type": t["source_type"],
+            "faiss_rank": t["faiss_rank"],
+            "bm25_rank": t["bm25_rank"],
+            "bm25_score": t["bm25_score"],
+        })
+
+    return results
+
+
+def print_retrieval_log(results: List[dict], top_k: int = 3):
+    """打印检索结果日志，标明每条数据的来源（FAISS / BM25 / FAISS+BM25）"""
+
+    header = f"{'#':<3} {'来源':<14} {'类型':<6} {'FAISS排名':<10} {'BM25排名':<9} {'BM25分数':<9} {'RRF分数':<9} {'FAISS距离':<10} {'来源文件'}"
+    sep = "-" * len(header)
+
+    print(f"\n{'='*60}")
+    print("  检索结果日志（混合检索: FAISS + BM25 → RRF 融合）")
+    print(f"{'='*60}")
+    print(header)
+    print(sep)
+
+    for i, r in enumerate(results[:20], start=1):  # 最多展示前20条
+        doc_type = r["doc"].metadata.get("type", "?")
+        source = r["doc"].metadata.get("source", "?")[:50]
+        faiss_rank = str(r.get("faiss_rank") or "-")
+        bm25_rank = str(r.get("bm25_rank") or "-")
+        bm25_score = f"{r['bm25_score']:.4f}" if r.get("bm25_score") is not None else "-"
+        source_type = r.get("source_type", "?")
+
+        # 来源标记
+        if source_type == "FAISS+BM25":
+            tag = "FAISS + BM25"
+        elif source_type == "FAISS-only":
+            tag = "FAISS only"
+        elif source_type == "BM25-only":
+            tag = "BM25 only"
+        else:
+            tag = source_type
+
+        line = f"{i:<3} {tag:<14} {doc_type:<6} {faiss_rank:<10} {bm25_rank:<9} {bm25_score:<9} {r['similarity']:.6f}  {r.get('faiss_distance', '-'):>8.4f}  {source}"
+        print(line)
+
+    # 统计汇总
+    text_results = [r for r in results if r["doc"].metadata.get("type") == "text"]
+    top_text = text_results[:top_k]
+    faiss_only = sum(1 for r in top_text if r.get("source_type") == "FAISS-only")
+    bm25_only = sum(1 for r in top_text if r.get("source_type") == "BM25-only")
+    both = sum(1 for r in top_text if r.get("source_type") == "FAISS+BM25")
+
+    print(sep)
+    print(f"  最终送入LLM的Top-{top_k}文本: FAISS独有={faiss_only}, BM25独有={bm25_only}, 双路重合={both}")
+    print(f"{'='*60}\n")

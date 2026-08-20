@@ -1,0 +1,49 @@
+# -*- coding: utf-8 -*-
+"""迪士尼RAG助手 — 统一配置"""
+
+import os
+
+# API 配置
+DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY")
+if not DASHSCOPE_API_KEY:
+    raise ValueError("请设置 'DASHSCOPE_API_KEY' 环境变量")
+
+# 路径（相对于 src/ 的上级目录，即项目根目录）
+_SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+_PROJECT_DIR = os.path.dirname(_SRC_DIR)
+DOCS_DIR = os.path.join(_PROJECT_DIR, "迪士尼RAG知识库（完整）")
+INDEX_PATH = os.path.join(_PROJECT_DIR, "disney_index")
+
+# 模型
+MULTIMODAL_EMBEDDING_MODEL = "tongyi-embedding-vision-plus"
+LLM_MODEL = "qwen-flash"
+LLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+# 文本切分
+CHUNK_SIZE = 500
+CHUNK_OVERLAP = 50
+
+# 图片
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp"}
+
+# 视频知识库
+VIDEO_KNOWLEDGE = [
+    {
+        "url": "https://dataset-1255932437.cos.ap-nanjing.myqcloud.com/mp4/car.mp4",
+        "description": "汽车剐蹭视频",
+    }
+]
+
+# 查询配置
+IMAGE_KEYWORDS = ["图片", "海报", "照片", "看看", "长什么样", "图"]
+VIDEO_KEYWORDS = ["视频", "录像", "影片", "看一下", "播放"]
+MEDIA_DISTANCE_THRESHOLD = 3.0
+TOP_K = 3
+
+# 重试
+MAX_RETRIES = 5
+
+# BM25 + FAISS 混合检索
+BM25_INDEX_PATH = os.path.join(INDEX_PATH, "bm25_index.pkl")
+HYBRID_TOP_K = 20   # 每次检索从各索引取的数量（用于 RRF 融合）
+RRF_K = 60           # RRF 常数
