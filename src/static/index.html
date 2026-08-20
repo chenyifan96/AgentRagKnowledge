@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>迪士尼 RAG 助手</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="logo">🏰</div>
+      <div>
+        <h1>迪士尼 RAG 助手</h1>
+        <p class="subtitle">FAISS + BM25 混合检索 · RRF 融合 · 多模态知识库</p>
+      </div>
+    </header>
+
+    <main id="chat" class="chat">
+      <div class="msg assistant">
+        <div class="bubble">
+          你好！我是迪士尼客服助手 ✨ 关于乐园项目、门票、酒店、餐饮、应急处理等问题都可以问我。
+          回答下方的「检索详情」可以看到每条知识来自 FAISS 向量检索还是 BM25 关键词检索。
+        </div>
+      </div>
+    </main>
+
+    <footer class="input-bar">
+      <input id="query-input" type="text" placeholder="例如：上海迪士尼有哪些适合小朋友的项目？"
+             autocomplete="off" maxlength="200">
+      <button id="send-btn">发送</button>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

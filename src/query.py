@@ -45,15 +45,23 @@ def detect_media_intent(query: str) -> tuple:
     )
 
 
-def rag_ask(query: str, vectorstore: FAISS, bm25_retriever) -> str:
+def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
+    """完整 RAG 流水线：向量化 → 混合检索 → 媒体匹配 → LLM 生成。
+
+    返回结构化结果（不打印日志），供 CLI 与 Web 端共用：
+    {
+        "answer": str,                  # 回答文本（命中媒体时末尾附图片路径/视频链接）
+        "results": List[dict],          # hybrid_search 全量融合结果
+        "text_results": List[dict],     # 送入 LLM 的 Top-K 文本
+        "matched_image": dict | None,   # 图片 metadata（含 path）
+        "matched_video": dict | None,   # 视频 metadata（含 url）
+    }
+    """
     embeddings: DashScopeMultiModalEmbeddings = vectorstore.embeddings
     query_vec = embeddings.embed_query(query)
 
     # 混合检索：FAISS + BM25 → RRF 融合
     results = hybrid_search(query, query_vec, vectorstore, bm25_retriever)
-
-    # 打印检索日志
-    print_retrieval_log(results, TOP_K)
 
     # 检测媒体意图
     want_image, want_video = detect_media_intent(query)
@@ -107,7 +115,20 @@ def rag_ask(query: str, vectorstore: FAISS, bm25_retriever) -> str:
     if matched_video:
         answer += f"\n\n[相关视频]: {matched_video['url']}"
 
-    return answer
+    return {
+        "answer": answer,
+        "results": results,
+        "text_results": text_results,
+        "matched_image": matched_image,
+        "matched_video": matched_video,
+    }
+
+
+def rag_ask(query: str, vectorstore: FAISS, bm25_retriever) -> str:
+    """CLI 入口：跑流水线并打印检索日志，返回回答文本。"""
+    r = rag_pipeline(query, vectorstore, bm25_retriever)
+    print_retrieval_log(r["results"], TOP_K)
+    return r["answer"]
 
 
 if __name__ == "__main__":

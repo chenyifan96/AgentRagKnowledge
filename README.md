@@ -20,6 +20,8 @@ src/
 ├── retriever.py       # BM25 检索器 + RRF 融合（混合检索）
 ├── build_index.py     # 构建索引（FAISS + BM25）
 ├── query.py           # 交互查询（混合检索 → LCEL 链 → 回答）
+├── web_app.py         # Web 端（FastAPI：/api/chat + 静态页面托管）
+├── static/            # Web 前端（原生 HTML/CSS/JS，零构建）
 └── 1/2/3-*.py         # 教学示例（对应根目录同名 .ipynb）
 
 迪士尼RAG知识库（完整）/   # 知识库（文档 + 图片 + 视频）
@@ -41,7 +43,18 @@ python src/build_index.py
 
 # 4. 启动交互查询（输入 quit 退出）
 python src/query.py
+
+# 或者启动 Web 界面（浏览器打开 http://127.0.0.1:8000）
+python src/web_app.py
 ```
+
+## Web 界面
+
+`web_app.py` 提供 FastAPI 后端 + `static/` 原生前端（无构建步骤）：
+
+- 聊天问答，每条回答下方可展开**检索详情面板**——展示每条知识的来源（FAISS 向量命中 / BM25 关键词命中 / 双路命中）、RRF 分数、FAISS 距离、来源文件
+- `GET /api/health` 启动自检；`POST /api/chat` 为问答接口，可独立于页面调用
+- 媒体命中（图片路径/视频链接）以文字形式附在回答末尾
 
 ## 依赖
 
