@@ -38,7 +38,8 @@ src/
 ├── config.py              # 统一配置（路径、模型、chunk参数、关键词、混合检索参数）
 ├── embeddings.py           # DashScopeMultiModalEmbeddings（LangChain Embeddings + 图片/视频扩展）
 ├── loaders.py              # 文档解析器（.docx/.doc/.pdf/.pptx → 纯文本）
-├── retriever.py            # BM25 检索器 + RRF 融合（FAISS + BM25 混合检索）
+├── retriever.py            # BM25 检索器 + RRF 融合 + rerank 重排 + 媒体类型过滤召回
+├── reranker.py             # gte-rerank-v2 精排（cross-encoder，失败降级回 RRF 顺序）
 ├── build_index.py          # 构建索引（FAISS + BM25，双索引同目录保存）
 ├── query.py                # 交互查询（加载双索引 → 混合检索 → LCEL 链）
 ├── web_app.py              # FastAPI Web 端（/api/chat + 静态页 src/static/）
@@ -58,11 +59,11 @@ disney_index/                # FAISS (index.faiss/index.pkl) + BM25 (bm25_index.
 
 ### Query flow (query.py)
 
-1. Embed query → `hybrid_search` → `print_retrieval_log` (shows which results came from FAISS-only / BM25-only / both).
+1. Embed query → `hybrid_search` → `rerank_results` re-orders the top `RERANK_CANDIDATES` text candidates with DashScope `gte-rerank-v2` (cross-encoder; the account has no access to legacy `gte-rerank` — 403). Rerank failure degrades gracefully to RRF order; `RERANK_ENABLED=False` disables it. → `print_retrieval_log` (shows which results came from FAISS-only / BM25-only / both, plus rerank scores).
 2. Top-`TOP_K` text chunks become LLM context; media handled separately:
    - Keyword detection (`IMAGE_KEYWORDS`/`VIDEO_KEYWORDS` in config) flags image/video intent.
    - Media match runs a separate type-filtered FAISS search (`search_media`) over the whole index, gated by **raw FAISS L2 distance < `MEDIA_DISTANCE_THRESHOLD` (3.0)** — cross-modal distances (~1.5) are systematically larger than text-text (~0.55), so media can never appear in the text-dominated hybrid Top-K and must not be filtered out of `hybrid_search` results. Matched media is appended to the answer as file path / video URL.
-3. LCEL chain: `ChatPromptTemplate | ChatOpenAI | StrOutputParser`. `ChatOpenAI` uses DashScope's OpenAI-compatible endpoint (`qwen-flash`).
+3. LCEL chain: `ChatPromptTemplate | ChatOpenAI | StrOutputParser`. `ChatOpenAI` uses DashScope's OpenAI-compatible endpoint (`qwen3.7-plus`).
 
 ### Multi-modal ingestion (build_index.py)
 
@@ -77,7 +78,7 @@ disney_index/                # FAISS (index.faiss/index.pkl) + BM25 (bm25_index.
 
 ## Dependencies
 
-- `dashscope` — multi-modal embedding API
+- `dashscope` — multi-modal embedding API + gte-rerank-v2 rerank API
 - `faiss-cpu` — vector similarity search
 - `langchain` + `langchain-community` + `langchain-openai` + `langchain-text-splitters` — RAG framework
 - `rank-bm25` + `jieba` — BM25 keyword retrieval with Chinese tokenization

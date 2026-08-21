@@ -47,3 +47,8 @@ MAX_RETRIES = 5
 BM25_INDEX_PATH = os.path.join(INDEX_PATH, "bm25_index.pkl")
 HYBRID_TOP_K = 20   # 每次检索从各索引取的数量（用于 RRF 融合）
 RRF_K = 60           # RRF 常数
+
+# 精排（Rerank）— 混合检索后用 cross-encoder 对文本候选重排
+RERANK_MODEL = "gte-rerank-v2"  # 注意：本账号未开通旧版 gte-rerank（403），仅 v2 可用
+RERANK_CANDIDATES = 20          # 送入精排的文本候选数
+RERANK_ENABLED = True           # False 时跳过精排，直接用 RRF 顺序

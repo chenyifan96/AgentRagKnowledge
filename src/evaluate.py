@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from config import HYBRID_TOP_K, MEDIA_DISTANCE_THRESHOLD
 from query import load_vectorstore, detect_media_intent
-from retriever import hybrid_search, search_media
+from retriever import hybrid_search, search_media, rerank_results
 
 # ---- 金标准：文本检索（expect 为 source 子串，或候选列表） ----
 TEXT_CASES = [
@@ -78,7 +78,7 @@ def _hit_rank(text_docs, expects) -> int | None:
 
 def evaluate_text(vs, bm25, verbose: bool):
     print(f"\n文本检索评测（{len(TEXT_CASES)} 条，指标仅统计文本 chunk）")
-    header = f"{'#':<3} {'问题':<24} {'FAISS':<7} {'BM25':<7} {'Hybrid':<7}"
+    header = f"{'#':<3} {'问题':<24} {'FAISS':<7} {'BM25':<7} {'Hybrid':<7} {'+Rerank':<8}"
     print(header)
     print("-" * len(header))
 
@@ -93,6 +93,10 @@ def evaluate_text(vs, bm25, verbose: bool):
         results = hybrid_search(query, vec, vs, bm25)
         hybrid_docs = [r["doc"] for r in results if r["doc"].metadata.get("type") == "text"]
 
+        # Hybrid + Rerank（精排后的顺序；API 失败时等于 Hybrid）
+        reranked = rerank_results(query, results)
+        rerank_docs = [r["doc"] for r in reranked if r["doc"].metadata.get("type") == "text"]
+
         # 单路 FAISS（按 L2 距离）
         faiss_raw = vs.similarity_search_with_score_by_vector(vec, k=HYBRID_TOP_K)
         faiss_docs = [d for d, _ in faiss_raw if d.metadata.get("type") == "text"]
@@ -105,20 +109,21 @@ def evaluate_text(vs, bm25, verbose: bool):
             "faiss": _hit_rank(faiss_docs, expects),
             "bm25": _hit_rank(bm25_docs, expects),
             "hybrid": _hit_rank(hybrid_docs, expects),
+            "rerank": _hit_rank(rerank_docs, expects),
         }
         rows.append(row)
         fmt = lambda r: str(r) if r is not None else "×"
-        print(f"{len(rows):<3} {query[:24]:<24} {fmt(row['faiss']):<7} {fmt(row['bm25']):<7} {fmt(row['hybrid']):<7}")
+        print(f"{len(rows):<3} {query[:24]:<24} {fmt(row['faiss']):<7} {fmt(row['bm25']):<7} {fmt(row['hybrid']):<7} {fmt(row['rerank']):<8}")
         if verbose:
             for i, d in enumerate(hybrid_docs[:3], start=1):
                 print(f"      Top{i}: {d.metadata.get('source', '?')}")
 
     print("-" * len(header))
-    for key in ("faiss", "bm25", "hybrid"):
+    for key in ("faiss", "bm25", "hybrid", "rerank"):
         hit3 = sum(1 for r in rows if r[key] is not None and r[key] <= 3)
         hit5 = sum(1 for r in rows if r[key] is not None and r[key] <= 5)
         mrr = sum(1 / r[key] for r in rows if r[key]) / len(rows)
-        label = {"faiss": "FAISS ", "bm25": "BM25  ", "hybrid": "Hybrid"}[key]
+        label = {"faiss": "FAISS ", "bm25": "BM25  ", "hybrid": "Hybrid", "rerank": "+Rerank"}[key]
         print(f"  {label}  hit@3={hit3}/{len(rows)}  hit@5={hit5}/{len(rows)}  MRR={mrr:.3f}")
     return rows
 

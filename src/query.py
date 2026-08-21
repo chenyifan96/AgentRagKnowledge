@@ -23,9 +23,10 @@ from config import (
     VIDEO_KEYWORDS,
     MEDIA_DISTANCE_THRESHOLD,
     TOP_K,
+    RERANK_ENABLED,
 )
 from embeddings import DashScopeMultiModalEmbeddings
-from retriever import load_bm25, hybrid_search, print_retrieval_log, search_media
+from retriever import load_bm25, hybrid_search, print_retrieval_log, search_media, rerank_results
 
 
 def load_vectorstore() -> tuple:
@@ -60,8 +61,10 @@ def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
     embeddings: DashScopeMultiModalEmbeddings = vectorstore.embeddings
     query_vec = embeddings.embed_query(query)
 
-    # 混合检索：FAISS + BM25 → RRF 融合
+    # 混合检索：FAISS + BM25 → RRF 融合 → rerank 精排
     results = hybrid_search(query, query_vec, vectorstore, bm25_retriever)
+    if RERANK_ENABLED:
+        results = rerank_results(query, results)
 
     # 检测媒体意图
     want_image, want_video = detect_media_intent(query)

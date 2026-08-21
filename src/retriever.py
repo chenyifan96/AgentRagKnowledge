@@ -14,7 +14,8 @@ from langchain_community.vectorstores import FAISS
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from config import BM25_INDEX_PATH, HYBRID_TOP_K, RRF_K
+from config import BM25_INDEX_PATH, HYBRID_TOP_K, RRF_K, RERANK_CANDIDATES
+from reranker import rerank_documents
 
 
 class BM25Retriever:
@@ -183,6 +184,38 @@ def hybrid_search(
     return results
 
 
+def rerank_results(query: str, results: List[dict], candidates: int = RERANK_CANDIDATES) -> List[dict]:
+    """对混合检索结果里的文本条目做 rerank 精排：原位标注分数并重排。
+
+    - 候选取 results 中前 candidates 条文本（图片/视频的 page_content 是
+      占位符，没有语义，不送精排；媒体匹配走 search_media 独立通路）
+    - 命中的文本条目写入 r["rerank_score"]，文本整体按精排分降序排到前面
+    - rerank API 失败时原样返回（降级回 RRF 顺序），不中断流水线
+    """
+    text_idx = [i for i, r in enumerate(results)
+                if r["doc"].metadata.get("type") == "text"][:candidates]
+    if not text_idx:
+        return results
+
+    ranked = rerank_documents(query, [results[i]["doc"] for i in text_idx])
+    if ranked is None:
+        return results
+
+    score_by_doc = {id(doc): score for doc, score in ranked}
+    for i in text_idx:
+        score = score_by_doc.get(id(results[i]["doc"]))
+        if score is not None:
+            results[i]["rerank_score"] = score
+
+    reranked_text = sorted(
+        (results[i] for i in text_idx),
+        key=lambda r: r.get("rerank_score", float("-inf")),
+        reverse=True,
+    )
+    others = [r for i, r in enumerate(results) if i not in set(text_idx)]
+    return reranked_text + others
+
+
 def search_media(
     query_vec: List[float],
     faiss_store: FAISS,
@@ -208,13 +241,18 @@ def search_media(
 
 
 def print_retrieval_log(results: List[dict], top_k: int = 3):
-    """打印检索结果日志，标明每条数据的来源（FAISS / BM25 / FAISS+BM25）"""
+    """打印检索结果日志，标明每条数据的来源（FAISS / BM25 / FAISS+BM25）及精排分"""
 
-    header = f"{'#':<3} {'来源':<14} {'类型':<6} {'FAISS排名':<10} {'BM25排名':<9} {'BM25分数':<9} {'RRF分数':<9} {'FAISS距离':<10} {'来源文件'}"
+    has_rerank = any(r.get("rerank_score") is not None for r in results)
+
+    header = f"{'#':<3} {'来源':<14} {'类型':<6} {'FAISS排名':<10} {'BM25排名':<9} {'BM25分数':<9} {'RRF分数':<9} {'FAISS距离':<10} {'精排分':<9} {'来源文件'}" if has_rerank else \
+             f"{'#':<3} {'来源':<14} {'类型':<6} {'FAISS排名':<10} {'BM25排名':<9} {'BM25分数':<9} {'RRF分数':<9} {'FAISS距离':<10} {'来源文件'}"
     sep = "-" * len(header)
 
+    title = "  检索结果日志（混合检索: FAISS + BM25 → RRF 融合 → rerank 精排）" if has_rerank else \
+            "  检索结果日志（混合检索: FAISS + BM25 → RRF 融合）"
     print(f"\n{'='*60}")
-    print("  检索结果日志（混合检索: FAISS + BM25 → RRF 融合）")
+    print(title)
     print(f"{'='*60}")
     print(header)
     print(sep)
@@ -237,7 +275,9 @@ def print_retrieval_log(results: List[dict], top_k: int = 3):
         else:
             tag = source_type
 
-        line = f"{i:<3} {tag:<14} {doc_type:<6} {faiss_rank:<10} {bm25_rank:<9} {bm25_score:<9} {r['similarity']:.6f}  {r.get('faiss_distance', '-'):>8.4f}  {source}"
+        rerank_score = f"{r['rerank_score']:.4f}" if r.get("rerank_score") is not None else "-"
+        line = f"{i:<3} {tag:<14} {doc_type:<6} {faiss_rank:<10} {bm25_rank:<9} {bm25_score:<9} {r['similarity']:.6f}  {r.get('faiss_distance', '-'):>8.4f}  {rerank_score:<9} {source}" if has_rerank else \
+               f"{i:<3} {tag:<14} {doc_type:<6} {faiss_rank:<10} {bm25_rank:<9} {bm25_score:<9} {r['similarity']:.6f}  {r.get('faiss_distance', '-'):>8.4f}  {source}"
         print(line)
 
     # 统计汇总

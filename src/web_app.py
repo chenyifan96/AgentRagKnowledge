@@ -73,6 +73,7 @@ def _serialize_retrieval(results: list, top_k_text: int) -> tuple:
             "doc_type": m.get("type", "?"),                   # text / image / video
             "source": m.get("source", "?"),
             "similarity": round(float(r["similarity"]), 6),   # RRF 分数
+            "rerank_score": round(float(r["rerank_score"]), 4) if r.get("rerank_score") is not None else None,  # gte-rerank 精排分
             "faiss_distance": round(float(faiss_dist), 4) if faiss_dist is not None and faiss_dist != float("inf") else None,
             "faiss_rank": r.get("faiss_rank"),
             "bm25_rank": r.get("bm25_rank"),
