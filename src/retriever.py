@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """BM25 + FAISS 混合检索器 — 通过 RRF（Reciprocal Rank Fusion）融合两路召回"""
 
+import hashlib
 import os
 import pickle
 import sys
@@ -61,6 +62,16 @@ def load_bm25(path: str = BM25_INDEX_PATH) -> Optional[BM25Retriever]:
     return BM25Retriever(data["docs"], data["tokenized_corpus"], BM25Okapi(data["tokenized_corpus"]))
 
 
+def _chunk_key(doc: Document) -> str:
+    """chunk 级身份键：同一文件内内容相同的 chunk 才视为同一条。
+
+    不能用 metadata["source"]（文件路径）——同一文件切出的所有 chunk 共享
+    source，会把不同 chunk 错误合并成一条（只保留首见 chunk 的正文）。
+    """
+    src = doc.metadata.get("source", "")
+    return hashlib.md5(f"{src}\x00{doc.page_content or ''}".encode("utf-8")).hexdigest()
+
+
 def rrf_merge(
     faiss_results: List[Tuple[Document, float]],
     bm25_results: List[Tuple[Document, float]],
@@ -81,13 +92,13 @@ def rrf_merge(
     track: dict = {}
 
     for rank, (doc, dist) in enumerate(faiss_results, start=1):
-        doc_id = doc.metadata.get("source", id(doc))
+        doc_id = _chunk_key(doc)
         rrf_scores[doc_id] = rrf_scores.get(doc_id, 0) + 1 / (k + rank)
         faiss_dist_map[doc_id] = dist
         track[doc_id] = {"source_type": "FAISS-only", "faiss_rank": rank, "bm25_rank": None, "bm25_score": None}
 
     for rank, (doc, score) in enumerate(bm25_results, start=1):
-        doc_id = doc.metadata.get("source", id(doc))
+        doc_id = _chunk_key(doc)
         rrf_scores[doc_id] = rrf_scores.get(doc_id, 0) + 1 / (k + rank)
         if doc_id in track:
             track[doc_id]["source_type"] = "FAISS+BM25"
@@ -98,9 +109,9 @@ def rrf_merge(
 
     doc_map = {}
     for doc, _ in faiss_results:
-        doc_map[doc.metadata.get("source", id(doc))] = doc
+        doc_map[_chunk_key(doc)] = doc
     for doc, _ in bm25_results:
-        key = doc.metadata.get("source", id(doc))
+        key = _chunk_key(doc)
         if key not in doc_map:
             doc_map[key] = doc
 
@@ -145,7 +156,7 @@ def hybrid_search(
         merged = [(doc, 1 / (1 + dist), dist) for doc, dist in faiss_docs_scores]
         merged.sort(key=lambda x: x[1], reverse=True)
         track = {
-            doc.metadata.get("source", id(doc)): {
+            _chunk_key(doc): {
                 "source_type": "FAISS-only", "faiss_rank": i, "bm25_rank": None, "bm25_score": None
             }
             for i, (doc, _) in enumerate(faiss_docs_scores, start=1)
@@ -154,7 +165,7 @@ def hybrid_search(
     # 统一成原有格式
     results = []
     for rank, (doc, rrf_score, faiss_dist) in enumerate(merged, start=1):
-        doc_id = doc.metadata.get("source", id(doc))
+        doc_id = _chunk_key(doc)
         t = track.get(doc_id, {"source_type": "?", "faiss_rank": None, "bm25_rank": None, "bm25_score": None})
         similarity = rrf_score
         distance = 1 / similarity - 1 if similarity > 0 else float("inf")
@@ -170,6 +181,30 @@ def hybrid_search(
         })
 
     return results
+
+
+def search_media(
+    query_vec: List[float],
+    faiss_store: FAISS,
+    media_type: str,
+    threshold: float,
+) -> Optional[Document]:
+    """跨模态媒体检索：类型过滤的 FAISS 召回，返回阈值内最近的媒体 Document（无则 None）。
+
+    媒体向量与文本查询的 L2 距离（~1.5）系统性大于文本-文本距离（~0.55），
+    媒体在以文本为主的 Top-K 融合结果里永远排不进前列（实测全库排名 350+）。
+    所以媒体匹配必须走独立的类型过滤召回，再单独过距离阈值，
+    不能复用 hybrid_search 的融合结果。IndexFlatL2 本身是暴力检索，
+    k=ntotal 全库取回的代价可忽略。
+    """
+    hits = faiss_store.similarity_search_with_score_by_vector(
+        query_vec, k=faiss_store.index.ntotal
+    )
+    # hits 按距离升序，第一个匹配类型的即最近的；最近的都过不了阈值则无命中
+    for doc, dist in hits:
+        if doc.metadata.get("type") == media_type:
+            return doc if dist < threshold else None
+    return None
 
 
 def print_retrieval_log(results: List[dict], top_k: int = 3):

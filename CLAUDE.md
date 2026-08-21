@@ -20,6 +20,9 @@ export DASHSCOPE_API_KEY=sk-xxx
 # Run interactive query/RAG pipeline (输入 quit 退出)
 .venv/bin/python src/query.py
 
+# Run retrieval evaluation (hit@k / MRR + media hits, 不调 LLM)
+.venv/bin/python src/evaluate.py
+
 # Install dependencies
 .venv/bin/pip install -r requirements.txt
 ```
@@ -38,6 +41,8 @@ src/
 ├── retriever.py            # BM25 检索器 + RRF 融合（FAISS + BM25 混合检索）
 ├── build_index.py          # 构建索引（FAISS + BM25，双索引同目录保存）
 ├── query.py                # 交互查询（加载双索引 → 混合检索 → LCEL 链）
+├── web_app.py              # FastAPI Web 端（/api/chat + 静态页 src/static/）
+├── evaluate.py             # 检索评测（金标准问答集 → hit@k/MRR + 媒体命中，不调 LLM）
 └── 1/2/3-*.py              # 教学示例（对应根目录同名 .ipynb）
 
 迪士尼RAG知识库（完整）/      # 知识库（5子目录，config.DOCS_DIR 指向这里）
@@ -49,14 +54,14 @@ disney_index/                # FAISS (index.faiss/index.pkl) + BM25 (bm25_index.
 - **FAISS** dense retrieval over multi-modal embeddings (text chunks + images + videos in one index).
 - **BM25** keyword retrieval — custom `BM25Retriever` using jieba tokenization + `BM25Okapi`; persisted as a pickle of `(docs, tokenized_corpus)`; rebuilt on load. Built from text chunks only.
 - **RRF fusion** (`rrf_merge`) merges both ranked lists by `1/(RRF_K + rank)`; `hybrid_search` is the unified entry point. If the BM25 pickle is missing, `query.py` degrades gracefully to FAISS-only.
-- **Quirk:** RRF dedup keys on `metadata["source"]` (the file's rel_path), so all chunks from the same document collapse into one entry — scores accumulate and only the first-seen chunk is kept.
+- RRF dedup keys on a chunk-level identity (`_chunk_key`, MD5 of source + page_content): the same chunk recalled by both routes fuses, but different chunks from the same file rank separately.
 
 ### Query flow (query.py)
 
 1. Embed query → `hybrid_search` → `print_retrieval_log` (shows which results came from FAISS-only / BM25-only / both).
 2. Top-`TOP_K` text chunks become LLM context; media handled separately:
    - Keyword detection (`IMAGE_KEYWORDS`/`VIDEO_KEYWORDS` in config) flags image/video intent.
-   - Media match requires **raw FAISS L2 distance < `MEDIA_DISTANCE_THRESHOLD` (3.0)** — not the RRF score. Matched media is appended to the answer as file path / video URL.
+   - Media match runs a separate type-filtered FAISS search (`search_media`) over the whole index, gated by **raw FAISS L2 distance < `MEDIA_DISTANCE_THRESHOLD` (3.0)** — cross-modal distances (~1.5) are systematically larger than text-text (~0.55), so media can never appear in the text-dominated hybrid Top-K and must not be filtered out of `hybrid_search` results. Matched media is appended to the answer as file path / video URL.
 3. LCEL chain: `ChatPromptTemplate | ChatOpenAI | StrOutputParser`. `ChatOpenAI` uses DashScope's OpenAI-compatible endpoint (`qwen-flash`).
 
 ### Multi-modal ingestion (build_index.py)

@@ -25,7 +25,7 @@ from config import (
     TOP_K,
 )
 from embeddings import DashScopeMultiModalEmbeddings
-from retriever import load_bm25, hybrid_search, print_retrieval_log
+from retriever import load_bm25, hybrid_search, print_retrieval_log, search_media
 
 
 def load_vectorstore() -> tuple:
@@ -69,21 +69,18 @@ def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
     # Top-k 文本
     text_results = [r for r in results if r["doc"].metadata.get("type") == "text"][:TOP_K]
 
-    # 匹配图片（用原始 FAISS L2 距离做阈值判断）
+    # 匹配图片/视频：独立的类型过滤召回 + 距离阈值。
+    # 跨模态距离系统性偏大，媒体在文本为主的融合结果里排不进 Top-K，
+    # 不能从 results 里筛（见 retriever.search_media 注释）。
     matched_image: Optional[dict] = None
     if want_image:
-        imgs = [r for r in results if r["doc"].metadata.get("type") == "image" and r.get("faiss_distance", float("inf")) < MEDIA_DISTANCE_THRESHOLD]
-        if imgs:
-            imgs.sort(key=lambda x: x["faiss_distance"])
-            matched_image = imgs[0]["doc"].metadata
+        doc = search_media(query_vec, vectorstore, "image", MEDIA_DISTANCE_THRESHOLD)
+        matched_image = doc.metadata if doc else None
 
-    # 匹配视频（用原始 FAISS L2 距离做阈值判断）
     matched_video: Optional[dict] = None
     if want_video:
-        vids = [r for r in results if r["doc"].metadata.get("type") == "video" and r.get("faiss_distance", float("inf")) < MEDIA_DISTANCE_THRESHOLD]
-        if vids:
-            vids.sort(key=lambda x: x["faiss_distance"])
-            matched_video = vids[0]["doc"].metadata
+        doc = search_media(query_vec, vectorstore, "video", MEDIA_DISTANCE_THRESHOLD)
+        matched_video = doc.metadata if doc else None
 
     # 构建上下文
     context_str = ""
@@ -96,7 +93,13 @@ def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
 
     # LCEL 链: prompt → llm → string
     prompt = ChatPromptTemplate.from_messages([
-        ("system", "你是一个迪士尼客服助手。"),
+        ("system",
+            "你是一个迪士尼客服助手。请严格遵守以下规则：\n"
+            "1. 仅根据[背景知识]中的内容回答用户问题，禁止编造背景知识中没有的信息；\n"
+            "2. 如果背景知识不足以回答，请如实告知暂时缺少相关资料，"
+            "并建议用户咨询园区演职人员或迪士尼官方渠道；\n"
+            "3. 始终保持迪士尼客服的友好、热情语气。"
+        ),
         ("user",
             "[背景知识]\n{context}\n[用户问题]\n{question}"
         ),
