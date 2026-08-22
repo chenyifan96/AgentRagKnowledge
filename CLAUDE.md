@@ -43,7 +43,7 @@ src/
 ├── build_index.py          # 构建索引（FAISS + BM25，双索引同目录保存）
 ├── query.py                # 交互查询（加载双索引 → 混合检索 → LCEL 链）
 ├── web_app.py              # FastAPI Web 端（/api/chat + 静态页 src/static/）
-├── evaluate.py             # 检索评测（金标准问答集 → hit@k/MRR + 媒体命中，不调 LLM）
+├── evaluate.py             # 检索评测（hit@k/MRR 四路对比 + 媒体命中 + 兜底检查，不调 LLM）
 └── 1/2/3-*.py              # 教学示例（对应根目录同名 .ipynb）
 
 迪士尼RAG知识库（完整）/      # 知识库（5子目录，config.DOCS_DIR 指向这里）
@@ -59,7 +59,7 @@ disney_index/                # FAISS (index.faiss/index.pkl) + BM25 (bm25_index.
 
 ### Query flow (query.py)
 
-1. Embed query → `hybrid_search` → `rerank_results` re-orders the top `RERANK_CANDIDATES` text candidates with DashScope `gte-rerank-v2` (cross-encoder; the account has no access to legacy `gte-rerank` — 403). Rerank failure degrades gracefully to RRF order; `RERANK_ENABLED=False` disables it. → `print_retrieval_log` (shows which results came from FAISS-only / BM25-only / both, plus rerank scores).
+1. Embed query → `hybrid_search` → `rerank_results` re-orders the top `RERANK_CANDIDATES` text candidates with DashScope `gte-rerank-v2` (cross-encoder; the account has no access to legacy `gte-rerank` — 403). Rerank failure degrades gracefully to RRF order; `RERANK_ENABLED=False` disables it. → relevance gate: if the best rerank score is below `RERANK_RELEVANCE_THRESHOLD` (0.15; calibrated on this KB — 30 in-domain queries scored [0.20, 0.92], 8 out-of-domain [0.006, 0.12]) or there are no text candidates, the pipeline short-circuits to `NO_CONTEXT_ANSWER` **without calling the LLM** (media matches still appended; result carries `gated: True`; no gating when rerank is unavailable). → `print_retrieval_log` (shows which results came from FAISS-only / BM25-only / both, plus rerank scores).
 2. Top-`TOP_K` text chunks become LLM context; media handled separately:
    - Keyword detection (`IMAGE_KEYWORDS`/`VIDEO_KEYWORDS` in config) flags image/video intent.
    - Media match runs a separate type-filtered FAISS search (`search_media`) over the whole index, gated by **raw FAISS L2 distance < `MEDIA_DISTANCE_THRESHOLD` (3.0)** — cross-modal distances (~1.5) are systematically larger than text-text (~0.55), so media can never appear in the text-dominated hybrid Top-K and must not be filtered out of `hybrid_search` results. Matched media is appended to the answer as file path / video URL.

@@ -57,6 +57,9 @@ function buildRetrievalPanel(data) {
   const s = data.summary;
   const media = data.media || {};
   let mediaNote = '';
+  if (data.gated) {
+    mediaNote += `<div class="media-note">🛟 未命中相关资料（精排最高分低于阈值），已跳过 LLM 返回标准话术</div>`;
+  }
   if (media.matched_image) {
     mediaNote += `<div class="media-note">🖼️ 命中图片：<code>${media.matched_image.path}</code></div>`;
   }

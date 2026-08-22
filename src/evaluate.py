@@ -21,7 +21,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from config import HYBRID_TOP_K, MEDIA_DISTANCE_THRESHOLD
+from config import HYBRID_TOP_K, MEDIA_DISTANCE_THRESHOLD, RERANK_RELEVANCE_THRESHOLD
 from query import load_vectorstore, detect_media_intent
 from retriever import hybrid_search, search_media, rerank_results
 
@@ -66,6 +66,18 @@ MEDIA_CASES = [
     {"query": "播放汽车剐蹭的视频", "expect_media": "video", "expect_source": "car.mp4"},
 ]
 
+# ---- 金标准：相关性兜底（领域外问题，知识库不可能有答案，应触发兜底而非硬答） ----
+OOD_CASES = [
+    "红烧肉怎么做",
+    "量子力学的基本原理是什么",
+    "明天北京的天气怎么样",
+    "Python 怎么写快排算法",
+    "美国大选投票流程",
+    "高血压吃什么药",
+    "梅西是哪个球队的",
+    "怎么注册一家公司",
+]
+
 
 def _hit_rank(text_docs, expects) -> int | None:
     """返回首个命中期望来源的排名（1-based），未命中返回 None"""
@@ -96,6 +108,7 @@ def evaluate_text(vs, bm25, verbose: bool):
         # Hybrid + Rerank（精排后的顺序；API 失败时等于 Hybrid）
         reranked = rerank_results(query, results)
         rerank_docs = [r["doc"] for r in reranked if r["doc"].metadata.get("type") == "text"]
+        best_rerank = reranked[0].get("rerank_score") if reranked else None
 
         # 单路 FAISS（按 L2 距离）
         faiss_raw = vs.similarity_search_with_score_by_vector(vec, k=HYBRID_TOP_K)
@@ -110,6 +123,7 @@ def evaluate_text(vs, bm25, verbose: bool):
             "bm25": _hit_rank(bm25_docs, expects),
             "hybrid": _hit_rank(hybrid_docs, expects),
             "rerank": _hit_rank(rerank_docs, expects),
+            "best_rerank": best_rerank,
         }
         rows.append(row)
         fmt = lambda r: str(r) if r is not None else "×"
@@ -156,14 +170,37 @@ def evaluate_media(vs, bm25):
     print(f"  媒体命中: {hits}/{total}")
 
 
+def evaluate_gate(vs, bm25, text_rows):
+    """相关性兜底评测：领域外问题应触发兜底（最高精排分 < 阈值），
+    领域内问题不应误杀（复用 evaluate_text 已算好的分数，不重复调 API）。"""
+    print(f"\n相关性兜底评测（阈值 {RERANK_RELEVANCE_THRESHOLD}）")
+    print("领域外问题（应触发兜底，不调 LLM）:")
+    ood_hit = 0
+    for q in OOD_CASES:
+        vec = vs.embeddings.embed_query(q)
+        results = rerank_results(q, hybrid_search(q, vec, vs, bm25))
+        best = results[0].get("rerank_score") if results else None
+        gated = best is not None and best < RERANK_RELEVANCE_THRESHOLD
+        ood_hit += gated
+        score = f"{best:.4f}" if best is not None else "N/A"
+        print(f"  [{'✓' if gated else '✗'}] {q}  (最高精排分 {score})")
+    print(f"  应拦尽拦: {ood_hit}/{len(OOD_CASES)}")
+
+    false_gate = sum(1 for r in text_rows
+                     if r.get("best_rerank") is not None
+                     and r["best_rerank"] < RERANK_RELEVANCE_THRESHOLD)
+    print(f"领域内误杀: {false_gate}/{len(text_rows)}（应为 0）")
+
+
 def main():
     parser = argparse.ArgumentParser(description="检索质量评测（不调 LLM）")
     parser.add_argument("-v", "--verbose", action="store_true", help="打印每条的 Hybrid Top-3 来源")
     args = parser.parse_args()
 
     vs, bm25 = load_vectorstore()
-    evaluate_text(vs, bm25, args.verbose)
+    rows = evaluate_text(vs, bm25, args.verbose)
     evaluate_media(vs, bm25)
+    evaluate_gate(vs, bm25, rows)
 
 
 if __name__ == "__main__":

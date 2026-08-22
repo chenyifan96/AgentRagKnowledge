@@ -118,6 +118,7 @@ def chat(req: ChatRequest):
     want_image, want_video = detect_media_intent(query)
     return {
         "answer": r["answer"],
+        "gated": r.get("gated", False),  # True=触发相关性兜底（未调 LLM，直接返回标准话术）
         "summary": summary,
         "media": {
             "intent_image": want_image,

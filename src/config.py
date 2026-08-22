@@ -52,3 +52,8 @@ RRF_K = 60           # RRF 常数
 RERANK_MODEL = "gte-rerank-v2"  # 注意：本账号未开通旧版 gte-rerank（403），仅 v2 可用
 RERANK_CANDIDATES = 20          # 送入精排的文本候选数
 RERANK_ENABLED = True           # False 时跳过精排，直接用 RRF 顺序
+
+# 相关性兜底：精排最高分低于阈值 → 判定知识库无相关资料，跳过 LLM 返回标准话术。
+# 校准依据（2026-08 实测本知识库）：30 条领域内问题最高精排分 ∈ [0.20, 0.92]，
+# 8 条领域外问题 ∈ [0.006, 0.118]，取中间值留双向余量。
+RERANK_RELEVANCE_THRESHOLD = 0.15

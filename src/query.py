@@ -24,9 +24,17 @@ from config import (
     MEDIA_DISTANCE_THRESHOLD,
     TOP_K,
     RERANK_ENABLED,
+    RERANK_RELEVANCE_THRESHOLD,
 )
 from embeddings import DashScopeMultiModalEmbeddings
 from retriever import load_bm25, hybrid_search, print_retrieval_log, search_media, rerank_results
+
+# 相关性兜底的标准话术（与 system prompt 规则 2 口径一致）
+NO_CONTEXT_ANSWER = (
+    "亲爱的游客，您好！很抱歉，我目前的资料库中暂时没有找到与您问题相关的资料。"
+    "建议您咨询园区演职人员，或通过迪士尼度假区官网、官方App、客服热线等官方渠道获取帮助。"
+    "如还有其他问题，我随时为您服务！"
+)
 
 
 def load_vectorstore() -> tuple:
@@ -47,13 +55,14 @@ def detect_media_intent(query: str) -> tuple:
 
 
 def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
-    """完整 RAG 流水线：向量化 → 混合检索 → 媒体匹配 → LLM 生成。
+    """完整 RAG 流水线：向量化 → 混合检索 → 精排 → 相关性兜底 → 媒体匹配 → LLM 生成。
 
     返回结构化结果（不打印日志），供 CLI 与 Web 端共用：
     {
         "answer": str,                  # 回答文本（命中媒体时末尾附图片路径/视频链接）
-        "results": List[dict],          # hybrid_search 全量融合结果
-        "text_results": List[dict],     # 送入 LLM 的 Top-K 文本
+        "gated": bool,                  # True=触发相关性兜底（无相关资料，未调 LLM）
+        "results": List[dict],          # hybrid_search 全量融合结果（含精排分）
+        "text_results": List[dict],     # 精排后送入 LLM 的 Top-K 文本
         "matched_image": dict | None,   # 图片 metadata（含 path）
         "matched_video": dict | None,   # 视频 metadata（含 url）
     }
@@ -85,35 +94,48 @@ def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
         doc = search_media(query_vec, vectorstore, "video", MEDIA_DISTANCE_THRESHOLD)
         matched_video = doc.metadata if doc else None
 
-    # 构建上下文
-    context_str = ""
-    for i, r in enumerate(text_results):
-        m = r["doc"].metadata
-        context_str += (
-            f"背景知识 {i+1} (来源: {m['source']}, 相似度: {r['similarity']:.4f}):\n"
-            f"{r['doc'].page_content}\n\n"
-        )
-
-    # LCEL 链: prompt → llm → string
-    prompt = ChatPromptTemplate.from_messages([
-        ("system",
-            "你是一个迪士尼客服助手。请严格遵守以下规则：\n"
-            "1. 仅根据[背景知识]中的内容回答用户问题，禁止编造背景知识中没有的信息；\n"
-            "2. 如果背景知识不足以回答，请如实告知暂时缺少相关资料，"
-            "并建议用户咨询园区演职人员或迪士尼官方渠道；\n"
-            "3. 始终保持迪士尼客服的友好、热情语气。"
-        ),
-        ("user",
-            "[背景知识]\n{context}\n[用户问题]\n{question}"
-        ),
-    ])
-    llm = ChatOpenAI(
-        model=LLM_MODEL,
-        api_key=DASHSCOPE_API_KEY,
-        base_url=LLM_BASE_URL,
+    # 相关性兜底：无文本候选，或精排最高分低于阈值 → 判定知识库无相关资料，
+    # 跳过 LLM 调用直接返回标准话术（省一次 LLM 开销，也避免模型在无关
+    # 上下文里强行找答案）。媒体命中仍会追加在末尾。
+    # rerank 不可用（降级回 RRF，无 rerank_score）时不兜底，保持旧行为。
+    gated = not text_results or (
+        "rerank_score" in text_results[0]
+        and text_results[0]["rerank_score"] < RERANK_RELEVANCE_THRESHOLD
     )
-    chain = prompt | llm | StrOutputParser()
-    answer = chain.invoke({"context": context_str, "question": query})
+
+    if gated:
+        answer = NO_CONTEXT_ANSWER
+    else:
+        # 构建上下文（相关度优先展示精排分，rerank 降级时退回 RRF 分数）
+        context_str = ""
+        for i, r in enumerate(text_results):
+            m = r["doc"].metadata
+            score = r.get("rerank_score", r["similarity"])
+            context_str += (
+                f"背景知识 {i+1} (来源: {m['source']}, 相关度: {score:.4f}):\n"
+                f"{r['doc'].page_content}\n\n"
+            )
+
+        # LCEL 链: prompt → llm → string
+        prompt = ChatPromptTemplate.from_messages([
+            ("system",
+                "你是一个迪士尼客服助手。请严格遵守以下规则：\n"
+                "1. 仅根据[背景知识]中的内容回答用户问题，禁止编造背景知识中没有的信息；\n"
+                "2. 如果背景知识不足以回答，请如实告知暂时缺少相关资料，"
+                "并建议用户咨询园区演职人员或迪士尼官方渠道；\n"
+                "3. 始终保持迪士尼客服的友好、热情语气。"
+            ),
+            ("user",
+                "[背景知识]\n{context}\n[用户问题]\n{question}"
+            ),
+        ])
+        llm = ChatOpenAI(
+            model=LLM_MODEL,
+            api_key=DASHSCOPE_API_KEY,
+            base_url=LLM_BASE_URL,
+        )
+        chain = prompt | llm | StrOutputParser()
+        answer = chain.invoke({"context": context_str, "question": query})
 
     # 附加媒体
     if matched_image:
@@ -123,6 +145,7 @@ def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
 
     return {
         "answer": answer,
+        "gated": gated,
         "results": results,
         "text_results": text_results,
         "matched_image": matched_image,
