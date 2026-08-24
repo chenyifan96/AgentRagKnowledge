@@ -42,7 +42,7 @@ src/
 ├── reranker.py             # gte-rerank-v2 精排（cross-encoder，失败降级回 RRF 顺序）
 ├── build_index.py          # 构建索引（FAISS + BM25，双索引同目录保存）
 ├── query.py                # 交互查询（加载双索引 → 混合检索 → LCEL 链）
-├── web_app.py              # FastAPI Web 端（/api/chat + 静态页 src/static/）
+├── web_app.py              # FastAPI Web 端（/api/chat、流式 /api/chat/stream + 静态页 src/static/）
 ├── evaluate.py             # 检索评测（hit@k/MRR 四路对比 + 媒体命中 + 兜底检查，不调 LLM）
 └── 1/2/3-*.py              # 教学示例（对应根目录同名 .ipynb）
 
@@ -63,7 +63,7 @@ disney_index/                # FAISS (index.faiss/index.pkl) + BM25 (bm25_index.
 2. Top-`TOP_K` text chunks become LLM context; media handled separately:
    - Keyword detection (`IMAGE_KEYWORDS`/`VIDEO_KEYWORDS` in config) flags image/video intent.
    - Media match runs a separate type-filtered FAISS search (`search_media`) over the whole index, gated by **raw FAISS L2 distance < `MEDIA_DISTANCE_THRESHOLD` (3.0)** — cross-modal distances (~1.5) are systematically larger than text-text (~0.55), so media can never appear in the text-dominated hybrid Top-K and must not be filtered out of `hybrid_search` results. Matched media is appended to the answer as file path / video URL.
-3. LCEL chain: `ChatPromptTemplate | ChatOpenAI | StrOutputParser`. `ChatOpenAI` uses DashScope's OpenAI-compatible endpoint (`qwen3.7-plus`).
+3. LCEL chain: `ChatPromptTemplate | ChatOpenAI | StrOutputParser`. `ChatOpenAI` uses DashScope's OpenAI-compatible endpoint (`qwen3.7-plus`). `rag_pipeline` is the blocking path (CLI, `/api/chat`); `rag_pipeline_stream` is a generator yielding `meta`/`delta`/`done` events for the NDJSON stream endpoint `/api/chat/stream` (web frontend types the answer progressively). Both share `_retrieve`/`_build_chain`/`_append_media`.
 
 ### Multi-modal ingestion (build_index.py)
 

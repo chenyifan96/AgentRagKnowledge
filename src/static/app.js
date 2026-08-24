@@ -80,7 +80,7 @@ function buildRetrievalPanel(data) {
     </details>`;
 }
 
-// ---------- 发送 ----------
+// ---------- 发送（流式） ----------
 
 async function send() {
   const query = inputEl.value.trim();
@@ -91,19 +91,55 @@ async function send() {
   inputEl.value = '';
 
   addMsg('user', query.replace(/&/g, '&amp;').replace(/</g, '&lt;'));
-  const thinking = addMsg('assistant thinking', '<span class="dots"><i></i><i></i><i></i></span> 检索知识库并生成回答中，约需 10~30 秒…');
+  const thinking = addMsg('assistant thinking', '<span class="dots"><i></i><i></i><i></i></span> 检索知识库中…');
 
   try {
-    const res = await fetch('/api/chat', {
+    const res = await fetch('/api/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try { detail = (await res.json()).detail || detail; } catch { /* 非 JSON 错误体 */ }
+      throw new Error(detail);
+    }
 
+    // 逐行消费 NDJSON 事件流，delta 到达即上屏
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let streamed = '';
+    let payload = null;
+
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const ev = JSON.parse(line);
+
+        if (ev.type === 'delta') {
+          // 流式期间按纯文本增量上屏（结束时再整体富渲染），避免半截标签渲染出鬼画符
+          streamed += ev.text;
+          thinking.className = 'bubble';
+          thinking.textContent = streamed;
+          chatEl.scrollTop = chatEl.scrollHeight;
+        } else if (ev.type === 'done') {
+          payload = ev.payload;
+        } else if (ev.type === 'error') {
+          throw new Error(ev.detail);
+        }
+      }
+    }
+
+    if (!payload) throw new Error('连接中断，未收到完整响应');
     thinking.className = 'bubble';
-    thinking.innerHTML = renderAnswer(data.answer) + buildRetrievalPanel(data);
+    thinking.innerHTML = renderAnswer(payload.answer) + buildRetrievalPanel(payload);
   } catch (err) {
     thinking.className = 'bubble error';
     thinking.innerHTML = `⚠️ 出错了：${String(err.message || err).replace(/</g, '&lt;')}`;

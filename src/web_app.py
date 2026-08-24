@@ -7,23 +7,25 @@
     cd src && uvicorn web_app:app --port 8000
 
 端点:
-    GET  /api/health   启动自检（索引条目数）
-    POST /api/chat     问答（混合检索 → LLM 生成 → 结构化检索详情）
-    GET  /             前端聊天页面（src/static/）
+    GET  /api/health          启动自检（索引条目数）
+    POST /api/chat            问答（阻塞，一次性返回完整结果）
+    POST /api/chat/stream     问答（流式 NDJSON：meta → delta* → done）
+    GET  /                    前端聊天页面（src/static/）
 """
+import json
 import os
 import sys
 from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from query import load_vectorstore, rag_pipeline, detect_media_intent
+from query import load_vectorstore, rag_pipeline, rag_pipeline_stream, detect_media_intent
 
 # 全局索引单例（lifespan 启动时加载一次，加载约 3s）
 _vectorstore = None
@@ -100,20 +102,8 @@ def health():
     }
 
 
-@app.post("/api/chat")
-def chat(req: ChatRequest):
-    query = req.query.strip()
-    if not query:
-        raise HTTPException(status_code=422, detail="问题不能为空")
-
-    try:
-        r = rag_pipeline(query, _vectorstore, _bm25)
-    except Exception as e:
-        return JSONResponse(
-            status_code=502,
-            content={"detail": f"RAG 流水线执行失败: {type(e).__name__}: {e}"},
-        )
-
+def _chat_payload(query: str, r: dict) -> dict:
+    """/api/chat 与流式端点 done 事件共用的响应结构"""
     retrieval, summary = _serialize_retrieval(r["results"], len(r["text_results"]))
     want_image, want_video = detect_media_intent(query)
     return {
@@ -128,6 +118,53 @@ def chat(req: ChatRequest):
         },
         "retrieval": retrieval,
     }
+
+
+@app.post("/api/chat")
+def chat(req: ChatRequest):
+    query = req.query.strip()
+    if not query:
+        raise HTTPException(status_code=422, detail="问题不能为空")
+
+    try:
+        r = rag_pipeline(query, _vectorstore, _bm25)
+    except Exception as e:
+        return JSONResponse(
+            status_code=502,
+            content={"detail": f"RAG 流水线执行失败: {type(e).__name__}: {e}"},
+        )
+
+    return _chat_payload(query, r)
+
+
+@app.post("/api/chat/stream")
+def chat_stream(req: ChatRequest):
+    """流式问答（NDJSON，每行一个 JSON 事件）：
+
+        {"type": "meta",  "gated": bool}     检索完成
+        {"type": "delta", "text": str}       回答文本增量（可多次）
+        {"type": "done",  "payload": {...}}  结束，payload 与 /api/chat 响应同构
+        {"type": "error", "detail": str}     中途失败（此时 HTTP 状态已是 200）
+    """
+    query = req.query.strip()
+    if not query:
+        raise HTTPException(status_code=422, detail="问题不能为空")
+    if _vectorstore is None:
+        raise HTTPException(status_code=503, detail="索引未加载")
+
+    def event_gen():
+        try:
+            for event in rag_pipeline_stream(query, _vectorstore, _bm25):
+                if event["type"] == "done":
+                    event = {"type": "done", "payload": _chat_payload(query, event["result"])}
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+        except Exception as e:
+            yield json.dumps(
+                {"type": "error", "detail": f"{type(e).__name__}: {e}"},
+                ensure_ascii=False,
+            ) + "\n"
+
+    return StreamingResponse(event_gen(), media_type="application/x-ndjson")
 
 
 # 前端静态页面（挂载在最后，避免遮蔽 /api 路由）
