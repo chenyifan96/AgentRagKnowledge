@@ -26,6 +26,16 @@ CHUNK_OVERLAP = 50
 # 图片
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp"}
 
+# 构建知识库时跳过的文件（相对 DOCS_DIR）。
+# 这两份 PDF 已由 MinerU 云端解析为同名 .md（见 src/mineru_parse.py），
+# 原文件再入库会造成同一内容双份（含 (1) 重复副本）。
+KB_EXCLUDE_FILES = {
+    "1-产品与服务详情/迪士尼公司发展分析.pdf",
+    "1-产品与服务详情/迪士尼公司发展分析(1).pdf",
+    "1-产品与服务详情/全球迪士尼乐园的现状和启示.pdf",
+    "1-产品与服务详情/全球迪士尼乐园的现状和启示(1).pdf",
+}
+
 # 视频知识库
 VIDEO_KNOWLEDGE = [
     {

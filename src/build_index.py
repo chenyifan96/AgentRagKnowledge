@@ -23,6 +23,7 @@ from config import (
     IMAGE_EXTENSIONS,
     VIDEO_KNOWLEDGE,
     BM25_INDEX_PATH,
+    KB_EXCLUDE_FILES,
 )
 from embeddings import DashScopeMultiModalEmbeddings
 from loaders import parse_file
@@ -45,6 +46,7 @@ def build_and_save():
     image_docs = []
     ppt_skipped = []
     pdf_empty = []
+    excluded = []
 
     for root, dirs, files in os.walk(DOCS_DIR):
         dirs[:] = [d for d in dirs if not d.startswith(".")]
@@ -54,6 +56,11 @@ def build_and_save():
             file_path = os.path.join(root, filename)
             ext = os.path.splitext(filename)[1].lower()
             rel_path = os.path.relpath(file_path, DOCS_DIR)
+
+            # --- 显式排除（已被 MinerU .md 替换等）---
+            if rel_path in KB_EXCLUDE_FILES:
+                excluded.append(rel_path)
+                continue
 
             # --- 图片 ---
             if ext in IMAGE_EXTENSIONS:
@@ -75,7 +82,7 @@ def build_and_save():
                 continue
 
             # --- 文档类 ---
-            if ext not in (".docx", ".doc", ".pdf", ".pptx"):
+            if ext not in (".docx", ".doc", ".pdf", ".pptx", ".md"):
                 continue
 
             print(f"  [文档] {rel_path}")
@@ -182,6 +189,11 @@ def build_and_save():
         for f in ppt_skipped:
             print(f"  - {f}")
         print("  (旧 .ppt 格式需安装 LibreOffice 才能解析)")
+
+    if excluded:
+        print(f"\n显式排除的文件 ({len(excluded)}个，config.KB_EXCLUDE_FILES):")
+        for f in excluded:
+            print(f"  - {f}")
 
     if pdf_empty:
         print(f"\n文本为空的 PDF ({len(pdf_empty)}个):")

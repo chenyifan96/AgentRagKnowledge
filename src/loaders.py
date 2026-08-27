@@ -77,6 +77,12 @@ def parse_pptx(file_path: str) -> str:
     return "\n\n".join(all_text)
 
 
+def parse_md(file_path: str) -> str:
+    """解析 .md（MinerU 云端解析产物，直接读文本）"""
+    with open(file_path, "r", encoding="utf-8") as f:
+        return f.read().strip()
+
+
 def parse_file(file_path: str, ext: str) -> str:
     """根据扩展名分发解析器"""
     parsers = {
@@ -84,6 +90,7 @@ def parse_file(file_path: str, ext: str) -> str:
         ".doc": parse_doc,
         ".pdf": parse_pdf,
         ".pptx": parse_pptx,
+        ".md": parse_md,
     }
     if ext in parsers:
         return parsers[ext](file_path)

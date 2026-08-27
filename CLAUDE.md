@@ -14,6 +14,12 @@ source .venv/bin/activate
 # 必需环境变量（config.py 在 import 时检查，缺失直接抛错）
 export DASHSCOPE_API_KEY=sk-xxx
 
+# 可选环境变量：MinerU 云端 PDF 深度解析（仅 src/mineru_parse.py 使用）
+export MINERU_API_KEY=xxx
+
+# Deep-parse problem PDFs (scanned / broken layout) via MinerU cloud → same-name .md in the KB
+.venv/bin/python src/mineru_parse.py
+
 # Build the FAISS + BM25 indexes from the knowledge base
 .venv/bin/python src/build_index.py
 
@@ -37,9 +43,10 @@ Pipeline: `build_index.py` (ingest → indexes) then `query.py` (interactive RAG
 src/
 ├── config.py              # 统一配置（路径、模型、chunk参数、关键词、混合检索参数）
 ├── embeddings.py           # DashScopeMultiModalEmbeddings（LangChain Embeddings + 图片/视频扩展）
-├── loaders.py              # 文档解析器（.docx/.doc/.pdf/.pptx → 纯文本）
+├── loaders.py              # 文档解析器（.docx/.doc/.pdf/.pptx/.md → 纯文本）
 ├── retriever.py            # BM25 检索器 + RRF 融合 + rerank 重排 + 媒体类型过滤召回
 ├── reranker.py             # gte-rerank-v2 精排（cross-encoder，失败降级回 RRF 顺序）
+├── mineru_parse.py         # MinerU 云端 PDF 深度解析（一次性，扫描件/版面错乱 → 同名 .md）
 ├── build_index.py          # 构建索引（FAISS + BM25，双索引同目录保存）
 ├── query.py                # 交互查询（加载双索引 → 混合检索 → LCEL 链）
 ├── web_app.py              # FastAPI Web 端（/api/chat、流式 /api/chat/stream + 静态页 src/static/）
@@ -70,11 +77,12 @@ disney_index/                # FAISS (index.faiss/index.pkl) + BM25 (bm25_index.
 - Text docs → `RecursiveCharacterTextSplitter` (Chinese-aware separators) → `FAISS.from_documents`.
 - Images/videos are embedded via the custom `embed_image`/`embed_video` methods and **added manually** to the FAISS index + docstore (`_add_doc_to_store`), bypassing `embed_documents`. Their `page_content` is just a placeholder like `[图片] filename` — retrieval is purely by embedding vector.
 - Scanned PDFs extract empty text and are reported; `.ppt` files are skipped (would need LibreOffice).
+- PDFs that pypdf can't handle well (scanned, broken layout) are pre-converted to same-name `.md` by `src/mineru_parse.py` (MinerU cloud v4 API, OCR + layout reconstruction; token in `MINERU_API_KEY`). The replaced `.pdf` files are listed in `config.KB_EXCLUDE_FILES` so the build doesn't ingest the same content twice — when adding new MinerU conversions, extend that list. MinerU's md keeps `![](images/...)` refs to images that are not extracted; they are inert text noise for embedding/LLM.
 
 ### Custom components (LangChain doesn't cover these)
 
 - `DashScopeMultiModalEmbeddings` — pydantic `BaseModel` + `Embeddings`; batches text at 40/call, retries with `3^attempt` backoff up to `MAX_RETRIES`; `embed_image` sends base64 data URIs, `embed_video` sends a URL and averages frame vectors.
-- `loaders.py` — `.docx` tables converted to markdown; `.doc` parsed via macOS `textutil` subprocess (**darwin-only**); `.pdf` via pypdf; `.pptx` via python-pptx.
+- `loaders.py` — `.docx` tables converted to markdown; `.doc` parsed via macOS `textutil` subprocess (**darwin-only**); `.pdf` via pypdf; `.pptx` via python-pptx; `.md` read as-is (MinerU output).
 
 ## Dependencies
 
