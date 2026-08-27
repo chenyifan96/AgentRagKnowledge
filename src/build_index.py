@@ -7,6 +7,7 @@
 """
 import os
 import sys
+import hashlib
 from uuid import uuid4
 import numpy as np
 from langchain_core.documents import Document
@@ -47,6 +48,13 @@ def build_and_save():
     ppt_skipped = []
     pdf_empty = []
     excluded = []
+    # 内容去重：知识库里每份文件几乎都带一个 "(1)" 重复副本，
+    # 重复 chunk 会占 Top-K 名额、双倍嵌入费用。按内容哈希判重，
+    # 先入库者保留，后到者跳过（不删文件，只影响索引）。
+    seen_text_hashes = set()
+    seen_image_hashes = set()
+    dup_docs = []
+    dup_images = []
 
     for root, dirs, files in os.walk(DOCS_DIR):
         dirs[:] = [d for d in dirs if not d.startswith(".")]
@@ -64,6 +72,12 @@ def build_and_save():
 
             # --- 图片 ---
             if ext in IMAGE_EXTENSIONS:
+                with open(file_path, "rb") as f:
+                    img_hash = hashlib.md5(f.read()).hexdigest()
+                if img_hash in seen_image_hashes:
+                    dup_images.append(rel_path)
+                    continue
+                seen_image_hashes.add(img_hash)
                 print(f"  [图片] {rel_path}")
                 doc = Document(
                     page_content=f"[图片] {filename}",
@@ -99,6 +113,14 @@ def build_and_save():
                 else:
                     print("    警告: 未提取到文本")
                 continue
+
+            # 全文哈希去重（不同文件名但内容相同 → 只留第一份）
+            text_hash = hashlib.md5(full_text.encode("utf-8")).hexdigest()
+            if text_hash in seen_text_hashes:
+                dup_docs.append(rel_path)
+                print("    跳过: 与已入库文件内容完全相同（重复副本）")
+                continue
+            seen_text_hashes.add(text_hash)
 
             doc = Document(
                 page_content=full_text,
@@ -193,6 +215,16 @@ def build_and_save():
     if excluded:
         print(f"\n显式排除的文件 ({len(excluded)}个，config.KB_EXCLUDE_FILES):")
         for f in excluded:
+            print(f"  - {f}")
+
+    if dup_docs:
+        print(f"\n内容重复跳过的文档 ({len(dup_docs)}个，全文哈希相同):")
+        for f in dup_docs:
+            print(f"  - {f}")
+
+    if dup_images:
+        print(f"\n内容重复跳过的图片 ({len(dup_images)}个，文件字节相同):")
+        for f in dup_images:
             print(f"  - {f}")
 
     if pdf_empty:

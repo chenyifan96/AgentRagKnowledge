@@ -75,9 +75,10 @@ disney_index/                # FAISS (index.faiss/index.pkl) + BM25 (bm25_index.
 ### Multi-modal ingestion (build_index.py)
 
 - Text docs → `RecursiveCharacterTextSplitter` (Chinese-aware separators) → `FAISS.from_documents`.
+- **Content dedup at build time**: the KB ships nearly every file with a `(1)` duplicate copy. Parsed docs are deduped by `MD5(full_text)` and images by file-byte MD5 — first one in wins, later duplicates are skipped and reported. This cut the index from 707 to 471 entries and measurably improved retrieval (duplicate chunks were occupying Top-K slots).
 - Images/videos are embedded via the custom `embed_image`/`embed_video` methods and **added manually** to the FAISS index + docstore (`_add_doc_to_store`), bypassing `embed_documents`. Their `page_content` is just a placeholder like `[图片] filename` — retrieval is purely by embedding vector.
-- Scanned PDFs extract empty text and are reported; `.ppt` files are skipped (would need LibreOffice).
-- PDFs that pypdf can't handle well (scanned, broken layout) are pre-converted to same-name `.md` by `src/mineru_parse.py` (MinerU cloud v4 API, OCR + layout reconstruction; token in `MINERU_API_KEY`). The replaced `.pdf` files are listed in `config.KB_EXCLUDE_FILES` so the build doesn't ingest the same content twice — when adding new MinerU conversions, extend that list. MinerU's md keeps `![](images/...)` refs to images that are not extracted; they are inert text noise for embedding/LLM.
+- Scanned PDFs that remain un-parsed extract empty text and are reported; raw `.ppt` files are skipped by the main pipeline (would need LibreOffice).
+- PDFs that pypdf can't handle well (scanned, broken layout) **and all `.ppt` decks** are pre-converted to same-name `.md` by `src/mineru_parse.py` (MinerU cloud v4 API, OCR + layout reconstruction; token in `MINERU_API_KEY`; pass file paths as args — no default batch remains). The replaced problem PDFs are listed in `config.KB_EXCLUDE_FILES` so the build doesn't ingest the same content twice. MinerU's md keeps `![](images/...)` refs to images that are not extracted; they are inert text noise for embedding/LLM.
 
 ### Custom components (LangChain doesn't cover these)
 

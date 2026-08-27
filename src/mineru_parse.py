@@ -13,8 +13,8 @@ Markdown，落盘到知识库同名 .md，再由 build_index.py 正常入库。
     4. 下载 full_zip_url，解压取 full.md
 
 用法:
-    python src/mineru_parse.py                  # 解析默认的两份问题 PDF
-    python src/mineru_parse.py <pdf路径>...     # 解析任意 PDF（绝对或相对项目根）
+    python src/mineru_parse.py <文件路径>...    # 解析指定文件（相对知识库目录或绝对路径）
+历史批次（2 份问题 PDF + 5 份 .ppt）已转换完成，新文件一律传参指定。
 """
 import io
 import os
@@ -32,13 +32,10 @@ MODEL_VERSION = "vlm"  # vlm 版面理解最强，扫描件/双栏杂志排版�
 POLL_INTERVAL = 5      # 轮询间隔（秒）
 POLL_TIMEOUT = 1800    # 轮询超时：vlm 解析 33 页约几分钟，留足余量
 
-# 默认处理的两份问题 PDF（相对知识库目录）:
-#   - 迪士尼公司发展分析.pdf          33 页扫描件，pypdf 提取 0 字符，从未进过索引
-#   - 全球迪士尼乐园的现状和启示.pdf   双栏杂志排版，pypdf 提取出字间空格，BM25 失明
-DEFAULT_FILES = [
-    "1-产品与服务详情/迪士尼公司发展分析.pdf",
-    "1-产品与服务详情/全球迪士尼乐园的现状和启示.pdf",
-]
+# 历史批次已全部转换完成（2026-08）: 2 份问题 PDF（扫描件/版面错乱）+
+# 5 份唯一 .ppt（旧格式 pypdf 管线不支持）。默认不处理任何文件，
+# 新文件以参数传入: python src/mineru_parse.py <相对知识库路径>...
+DEFAULT_FILES = []
 
 
 def _headers(token: str) -> dict:
@@ -130,6 +127,8 @@ def main():
         raise SystemExit("请先设置 MINERU_API_KEY 环境变量（mineru.net → API管理 → 创建）")
 
     rel_paths = sys.argv[1:] or DEFAULT_FILES
+    if not rel_paths:
+        raise SystemExit(__doc__.split("用法:")[1].strip() if "用法:" in __doc__ else "请传入要解析的文件路径")
     paths = [p if os.path.isabs(p) else os.path.join(DOCS_DIR, p) for p in rel_paths]
     for p in paths:
         if not os.path.exists(p):
