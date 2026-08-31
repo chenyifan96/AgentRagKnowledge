@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from query import load_vectorstore, rag_pipeline, rag_pipeline_stream, detect_media_intent
+from query import load_vectorstore, rag_pipeline, rag_pipeline_stream
 
 # 全局索引单例（lifespan 启动时加载一次，加载约 3s）
 _vectorstore = None
@@ -105,14 +105,16 @@ def health():
 def _chat_payload(query: str, r: dict) -> dict:
     """/api/chat 与流式端点 done 事件共用的响应结构"""
     retrieval, summary = _serialize_retrieval(r["results"], len(r["text_results"]))
-    want_image, want_video = detect_media_intent(query)
+    intent = (r.get("intent") or {}).get("intent")  # classify_intent 判定的真实意图
     return {
         "answer": r["answer"],
         "gated": r.get("gated", False),  # True=触发相关性兜底（未调 LLM，直接返回标准话术）
+        "intent": intent,                # knowledge / image / video / chitchat
         "summary": summary,
         "media": {
-            "intent_image": want_image,
-            "intent_video": want_video,
+            "intent": intent,
+            "intent_image": intent == "image",
+            "intent_video": intent == "video",
             "matched_image": _sanitize_media(r["matched_image"]),
             "matched_video": _sanitize_media(r["matched_video"]),
         },

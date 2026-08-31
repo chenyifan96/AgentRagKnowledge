@@ -19,15 +19,18 @@ from config import (
     INDEX_PATH,
     LLM_MODEL,
     LLM_BASE_URL,
-    IMAGE_KEYWORDS,
-    VIDEO_KEYWORDS,
     MEDIA_DISTANCE_THRESHOLD,
     TOP_K,
+    SUBQUERY_TOP_K,
+    MAX_CONTEXT_CHUNKS,
     RERANK_ENABLED,
     RERANK_RELEVANCE_THRESHOLD,
 )
 from embeddings import DashScopeMultiModalEmbeddings
-from retriever import load_bm25, hybrid_search, print_retrieval_log, search_media, rerank_results
+from intent import classify_intent, CHITCHAT_FALLBACK_REPLY
+from retriever import (
+    load_bm25, hybrid_search, print_retrieval_log, search_media, rerank_results, _chunk_key,
+)
 
 # 相关性兜底的标准话术（与 system prompt 规则 2 口径一致）
 NO_CONTEXT_ANSWER = (
@@ -46,55 +49,88 @@ def load_vectorstore() -> tuple:
     return vs, bm25
 
 
-def detect_media_intent(query: str) -> tuple:
-    q = query.lower()
-    return (
-        any(kw in q for kw in IMAGE_KEYWORDS),
-        any(kw in q for kw in VIDEO_KEYWORDS),
-    )
-
-
 # ---------- 流水线（分阶段实现，阻塞版 rag_pipeline 与流式版 rag_pipeline_stream 共用） ----------
 
-def _retrieve(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
-    """检索阶段：向量化 → 混合检索 → 精排 → 媒体匹配 → 相关性兜底判定（不调 LLM）。"""
-    query_vec = vectorstore.embeddings.embed_query(query)
+def _retrieve(query: str, vectorstore: FAISS, bm25_retriever, sub_queries: list = None) -> dict:
+    """检索阶段：子问题拆分检索 → 混合检索 → 精排 → 席位融合 → 媒体匹配 → 相关性兜底判定。
 
-    # 混合检索：FAISS + BM25 → RRF 融合 → rerank 精排
-    results = hybrid_search(query, query_vec, vectorstore, bm25_retriever)
-    if RERANK_ENABLED:
-        results = rerank_results(query, results)
+    sub_queries: intent.classify_intent 拆出的 [{"intent", "query"}]。
+    - 单子问题（含降级）：与旧链路完全一致（TOP_K 席位、整段兜底逻辑）。
+    - 多子问题：每问独立走 嵌入+双路检索+精排，各占 SUBQUERY_TOP_K 个席位
+      （chunk 级去重，防一边独占 Top-K），只保留精排分过阈值的 chunk
+      （离题子问不污染上下文）；全部子问都无过线 chunk 才整体兜底。
+    - 媒体检索用媒体子问题自己的向量（不再用混合原句，跨模态距离更准）。
+    """
+    if not sub_queries:
+        sub_queries = [{"intent": "knowledge", "query": query}]
+    is_multi = len(sub_queries) > 1
+    seat_k = SUBQUERY_TOP_K if is_multi else TOP_K
 
-    # 检测媒体意图
-    want_image, want_video = detect_media_intent(query)
-
-    # Top-k 文本
-    text_results = [r for r in results if r["doc"].metadata.get("type") == "text"][:TOP_K]
-
-    # 匹配图片/视频：独立的类型过滤召回 + 距离阈值。
-    # 跨模态距离系统性偏大，媒体在文本为主的融合结果里排不进 Top-K，
-    # 不能从 results 里筛（见 retriever.search_media 注释）。
+    results_all = []      # 日志/前端展示用（多问时为各子问结果的顺序拼接）
+    sub_seats = []        # 每个子问分到的文本席位
     matched_image: Optional[dict] = None
-    if want_image:
-        doc = search_media(query_vec, vectorstore, "image", MEDIA_DISTANCE_THRESHOLD)
-        matched_image = doc.metadata if doc else None
-
     matched_video: Optional[dict] = None
-    if want_video:
-        doc = search_media(query_vec, vectorstore, "video", MEDIA_DISTANCE_THRESHOLD)
-        matched_video = doc.metadata if doc else None
 
-    # 相关性兜底：无文本候选，或精排最高分低于阈值 → 判定知识库无相关资料，
-    # 跳过 LLM 调用直接返回标准话术（省一次 LLM 开销，也避免模型在无关
-    # 上下文里强行找答案）。媒体命中仍会追加在末尾。
-    # rerank 不可用（降级回 RRF，无 rerank_score）时不兜底，保持旧行为。
-    gated = not text_results or (
-        "rerank_score" in text_results[0]
-        and text_results[0]["rerank_score"] < RERANK_RELEVANCE_THRESHOLD
-    )
+    for sq in sub_queries:
+        sq_query = sq["query"] or query
+        query_vec = vectorstore.embeddings.embed_query(sq_query)
+
+        # 混合检索：FAISS + BM25 → RRF 融合 → rerank 精排
+        results = hybrid_search(sq_query, query_vec, vectorstore, bm25_retriever)
+        if RERANK_ENABLED:
+            results = rerank_results(sq_query, results)
+        if is_multi:
+            for r in results:
+                r["from_sub"] = sq_query
+        results_all.extend(results)
+
+        # 文本席位：多问时先按精排阈值过滤（离题子问不占席位），单问保持旧行为
+        text = [r for r in results if r["doc"].metadata.get("type") == "text"]
+        if is_multi:
+            text = [r for r in text
+                    if "rerank_score" not in r or r["rerank_score"] >= RERANK_RELEVANCE_THRESHOLD]
+        sub_seats.append(text[:seat_k])
+
+        # 匹配图片/视频：独立的类型过滤召回 + 距离阈值，用媒体子问题自己的向量。
+        # 跨模态距离系统性偏大，媒体在文本为主的融合结果里排不进 Top-K，
+        # 不能从 results 里筛（见 retriever.search_media 注释）。
+        if sq["intent"] == "image" and matched_image is None:
+            doc = search_media(query_vec, vectorstore, "image", MEDIA_DISTANCE_THRESHOLD)
+            matched_image = doc.metadata if doc else None
+        if sq["intent"] == "video" and matched_video is None:
+            doc = search_media(query_vec, vectorstore, "video", MEDIA_DISTANCE_THRESHOLD)
+            matched_video = doc.metadata if doc else None
+
+    # 席位轮转合并：各子问按名次轮流入座（1a,1b,2a,2b,...），chunk 级去重。
+    # 防止先检索的子问独占 MAX_CONTEXT_CHUNKS 上限、后面的子问颗粒无收。
+    text_results = []
+    seen_keys = set()
+    for i in range(max(len(s) for s in sub_seats)):
+        for seats in sub_seats:
+            if i >= len(seats):
+                continue
+            key = _chunk_key(seats[i]["doc"])
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            text_results.append(seats[i])
+
+    if is_multi:
+        text_results = text_results[:MAX_CONTEXT_CHUNKS]
+        # 各子问已按阈值过滤，合并后仍为空 → 整体无相关资料
+        gated = not text_results
+    else:
+        # 相关性兜底：无文本候选，或精排最高分低于阈值 → 判定知识库无相关资料，
+        # 跳过 LLM 调用直接返回标准话术（省一次 LLM 开销，也避免模型在无关
+        # 上下文里强行找答案）。媒体命中仍会追加在末尾。
+        # rerank 不可用（降级回 RRF，无 rerank_score）时不兜底，保持旧行为。
+        gated = not text_results or (
+            "rerank_score" in text_results[0]
+            and text_results[0]["rerank_score"] < RERANK_RELEVANCE_THRESHOLD
+        )
 
     return {
-        "results": results,
+        "results": results_all,
         "text_results": text_results,
         "matched_image": matched_image,
         "matched_video": matched_video,
@@ -110,7 +146,9 @@ def _build_chain():
             "1. 仅根据[背景知识]中的内容回答用户问题，禁止编造背景知识中没有的信息；\n"
             "2. 如果背景知识不足以回答，请如实告知暂时缺少相关资料，"
             "并建议用户咨询园区演职人员或迪士尼官方渠道；\n"
-            "3. 始终保持迪士尼客服的友好、热情语气。"
+            "3. 始终保持迪士尼客服的友好、热情语气；\n"
+            "4. 如果用户的问题包含多个子问题，请逐问作答；"
+            "背景知识不足以回答的子问题，单独就该子问题如实说明缺少资料。"
         ),
         ("user",
             "[背景知识]\n{context}\n[用户问题]\n{question}"
@@ -125,13 +163,16 @@ def _build_chain():
 
 
 def _build_context(text_results: list) -> str:
-    """拼接 LLM 上下文（相关度优先展示精排分，rerank 降级时退回 RRF 分数）"""
+    """拼接 LLM 上下文（相关度优先展示精排分，rerank 降级时退回 RRF 分数；
+    多子问题时标注该 chunk 服务于哪个子问题）"""
     parts = []
     for i, r in enumerate(text_results):
         m = r["doc"].metadata
         score = r.get("rerank_score", r["similarity"])
+        sub = r.get("from_sub")
+        sub_tag = f", 关于: {sub[:18]}" if sub else ""
         parts.append(
-            f"背景知识 {i+1} (来源: {m['source']}, 相关度: {score:.4f}):\n"
+            f"背景知识 {i+1} (来源: {m['source']}{sub_tag}, 相关度: {score:.4f}):\n"
             f"{r['doc'].page_content}\n\n"
         )
     return "".join(parts)
@@ -153,11 +194,26 @@ def _final_result(answer: str, state: dict) -> dict:
         "text_results": state["text_results"],
         "matched_image": state["matched_image"],
         "matched_video": state["matched_video"],
+        "intent": state.get("intent"),       # classify_intent 的完整结果（含 source/rewritten_query）
+    }
+
+
+def _chitchat_state(intent: dict) -> dict:
+    """寒暄类的空检索状态：不检索、不调主 LLM、不触发兜底"""
+    return {
+        "results": [],
+        "text_results": [],
+        "matched_image": None,
+        "matched_video": None,
+        "gated": False,
+        "intent": intent,
     }
 
 
 def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
-    """完整 RAG 流水线（阻塞版）：向量化 → 混合检索 → 精排 → 相关性兜底 → 媒体匹配 → LLM 生成。
+    """完整 RAG 流水线（阻塞版）：意图识别 → 向量化 → 混合检索 → 精排 → 相关性兜底 → 媒体匹配 → LLM 生成。
+
+    寒暄（chitchat）在意图识别后直接返回回应，跳过检索与主 LLM。
 
     返回结构化结果（不打印日志），供 CLI 与 Web 端共用：
     {
@@ -167,9 +223,15 @@ def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
         "text_results": List[dict],     # 精排后送入 LLM 的 Top-K 文本
         "matched_image": dict | None,   # 图片 metadata（含 path）
         "matched_video": dict | None,   # 视频 metadata（含 url）
+        "intent": dict | None,          # 意图识别结果 {intent, rewritten_query, reply, source}
     }
     """
-    state = _retrieve(query, vectorstore, bm25_retriever)
+    intent = classify_intent(query)
+    if intent["intent"] == "chitchat":
+        return _final_result(intent["reply"] or CHITCHAT_FALLBACK_REPLY, _chitchat_state(intent))
+
+    state = _retrieve(query, vectorstore, bm25_retriever, sub_queries=intent.get("sub_queries"))
+    state["intent"] = intent
     if state["gated"]:
         answer = NO_CONTEXT_ANSWER
     else:
@@ -184,13 +246,24 @@ def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
 def rag_pipeline_stream(query: str, vectorstore: FAISS, bm25_retriever):
     """流式 RAG 流水线（Web 端用）：LLM 回答逐块产出。
 
+    寒暄（chitchat）在意图识别后直接推送回应并结束，跳过检索与主 LLM。
+
     依次 yield 事件 dict（由 Web 层序列化为 NDJSON）：
-      {"type": "meta",  "gated": bool}          检索完成，先告知是否触发兜底
-      {"type": "delta", "text": str}            回答文本增量（含末尾媒体追加）
-      {"type": "done",  "result": dict}         结束，附与 rag_pipeline 同构的结果
+      {"type": "meta",  "gated": bool, "intent": str}   检索完成，先告知是否触发兜底与意图
+      {"type": "delta", "text": str}                    回答文本增量（含末尾媒体追加）
+      {"type": "done",  "result": dict}                 结束，附与 rag_pipeline 同构的结果
     """
-    state = _retrieve(query, vectorstore, bm25_retriever)
-    yield {"type": "meta", "gated": state["gated"]}
+    intent = classify_intent(query)
+    if intent["intent"] == "chitchat":
+        answer = intent["reply"] or CHITCHAT_FALLBACK_REPLY
+        yield {"type": "meta", "gated": False, "intent": "chitchat"}
+        yield {"type": "delta", "text": answer}
+        yield {"type": "done", "result": _final_result(answer, _chitchat_state(intent))}
+        return
+
+    state = _retrieve(query, vectorstore, bm25_retriever, sub_queries=intent.get("sub_queries"))
+    state["intent"] = intent
+    yield {"type": "meta", "gated": state["gated"], "intent": intent["intent"]}
 
     if state["gated"]:
         answer = NO_CONTEXT_ANSWER
@@ -219,9 +292,13 @@ def rag_pipeline_stream(query: str, vectorstore: FAISS, bm25_retriever):
 
 
 def rag_ask(query: str, vectorstore: FAISS, bm25_retriever) -> str:
-    """CLI 入口：跑流水线并打印检索日志，返回回答文本。"""
+    """CLI 入口：跑流水线并打印意图与检索日志，返回回答文本。"""
     r = rag_pipeline(query, vectorstore, bm25_retriever)
-    print_retrieval_log(r["results"], TOP_K)
+    it = r.get("intent") or {}
+    extra = f" 改写: {it['rewritten_query']}" if it.get("rewritten_query") else ""
+    print(f"[意图] {it.get('intent', '?')}（{it.get('source', '?')}）{extra}")
+    if r["results"]:  # 寒暄类没有检索结果，不打印空表
+        print_retrieval_log(r["results"], TOP_K)
     return r["answer"]
 
 

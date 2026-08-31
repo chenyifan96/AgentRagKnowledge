@@ -44,6 +44,23 @@ VIDEO_KNOWLEDGE = [
     }
 ]
 
+# 意图识别（见 src/intent.py）：query 顶部一次轻量 LLM 调用，
+# 四分类 knowledge/image/video/chitchat + 查询规范化；chitchat 直接回应，
+# 跳过检索与主 LLM。失败/超时自动降级回下方关键词表（即旧版行为）。
+# 2026-08 实测：qwen-flash/turbo/plus 老档位免费额度已耗尽（403），
+# qwen3.7-flash 可用；qwen3.x 系列默认开思考模式（单次 4~11s），
+# intent.py 里已用 enable_thinking=False 关掉（~1s）。
+INTENT_MODEL = "qwen3.7-flash"
+INTENT_ENABLED = True   # False 时完全回退关键词判定（旧行为）
+INTENT_TIMEOUT = 8      # 秒：超时即降级，避免拖慢问答主链路
+
+# 复合问题拆分检索（意图识别拆出多个子问题时，每问独立检索后按席位融合，
+# 防止单一混合向量被多主题稀释。单问路径不受影响，仍用 TOP_K）
+MAX_SUB_QUERIES = 4     # 单次提问最多拆分的子问题数（防失控）
+SUBQUERY_TOP_K = 3      # 多子问题时每个子问的文本席位（精排分扁平，2 席会挤掉
+                        # 分差仅 ~0.01 的目标文档，实测 3 席才能兜住；单问仍用 TOP_K）
+MAX_CONTEXT_CHUNKS = 6  # 合并后上下文上限（2问×3席=6；3问以上轮转入座，每问保底 2 席）
+
 # 查询配置
 IMAGE_KEYWORDS = ["图片", "海报", "照片", "看看", "长什么样", "图"]
 VIDEO_KEYWORDS = ["视频", "录像", "影片", "看一下", "播放"]

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""迪士尼RAG助手 — 检索质量评测（纯检索层，不调 LLM）
+"""迪士尼RAG助手 — 检索质量评测
 
 用法:
     python src/evaluate.py           # 全量评测
@@ -10,7 +10,10 @@
     MRR   — 首个命中排名的倒数（未命中记 0）
 
 同时对比三路: FAISS / BM25 / Hybrid(RRF)，便于观察混合检索的增益或退化。
-媒体命中单独统计（关键词意图 + FAISS 距离阈值，与 rag_pipeline 同逻辑）。
+意图识别评测每条调一次 qwen3.7-flash（INTENT_ENABLED=False 时为关键词基线）；
+复合问题评测走真实拆分检索链路（意图拆分 → 逐问检索 → 席位融合，all-of 命中）；
+媒体命中走真实意图路径（媒体子问题向量 + 类型过滤召回 + FAISS 距离阈值，与 rag_pipeline 同逻辑）。
+文本检索与相关性兜底两段不调 LLM。
 
 金标准集基于知识库实际文件编写（期望来源为 source 子串，允许多个候选）。
 """
@@ -21,8 +24,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from config import HYBRID_TOP_K, MEDIA_DISTANCE_THRESHOLD, RERANK_RELEVANCE_THRESHOLD
-from query import load_vectorstore, detect_media_intent
+from config import HYBRID_TOP_K, MEDIA_DISTANCE_THRESHOLD, RERANK_RELEVANCE_THRESHOLD, INTENT_MODEL
+from query import load_vectorstore, _retrieve
+from intent import classify_intent
 from retriever import hybrid_search, search_media, rerank_results
 
 # ---- 金标准：文本检索（expect 为 source 子串，或候选列表） ----
@@ -63,11 +67,58 @@ TEXT_CASES = [
     {"query": "全球迪士尼乐园的发展现状怎么样", "expect": "全球迪士尼乐园的现状和启示"},
 ]
 
+# ---- 金标准：意图识别（四分类；重点覆盖关键词表的误伤/漏判反例） ----
+INTENT_CASES = [
+    # 关键词误伤反例：含"看看/看一下"但目的是咨询信息（旧表会误触发图片检索）
+    {"query": "看看门票多少钱", "expect": "knowledge"},
+    {"query": "看一下年票的使用规则", "expect": "knowledge"},
+    {"query": "我想看看香港迪士尼的攻略", "expect": "knowledge"},
+    # 关键词漏判例：无图片/视频字样，旧表不触发媒体检索
+    {"query": "有迪士尼邮轮的价格表实拍吗", "expect": "image"},
+    {"query": "邮轮长什么样，想瞅一眼", "expect": "image"},
+    {"query": "酒店房间有照片吗", "expect": "image"},
+    {"query": "剐蹭现场有画面回放吗", "expect": "video"},
+    {"query": "帮我放一下那个剐蹭的视频", "expect": "video"},
+    # 寒暄（旧版走完整检索后被兜底拦截，回"没有资料"话术很生硬）
+    {"query": "你好", "expect": "chitchat"},
+    {"query": "在吗", "expect": "chitchat"},
+    {"query": "谢谢你的帮助", "expect": "chitchat"},
+    {"query": "再见啦", "expect": "chitchat"},
+    {"query": "你是机器人吗", "expect": "chitchat"},
+    # 常规知识
+    {"query": "迪士尼门票多少钱一张", "expect": "knowledge"},
+    {"query": "创极速光轮有身高限制吗", "expect": "knowledge"},
+    {"query": "东京迪士尼有什么好吃的", "expect": "knowledge"},
+    {"query": "门票退款的流程是什么", "expect": "knowledge"},
+    {"query": "香港迪士尼有什么游玩攻略", "expect": "knowledge"},
+    {"query": "迪士尼乐园几点开门关门", "expect": "knowledge"},
+    # 明确的媒体意图（新旧都能判对，回归保护）
+    {"query": "我想看看创极速光轮的照片", "expect": "image"},
+    # 复合问题：expect 为 list 时要求拆出的实质子问题意图逐项一致（顺序敏感）
+    {"query": "门票多少钱，顺便给我看看邮轮的图片", "expect": ["knowledge", "image"]},
+    {"query": "门票多少钱，酒店有哪些房型", "expect": ["knowledge", "knowledge"]},
+    {"query": "你好，门票多少钱，酒店有哪些房型", "expect": ["knowledge", "knowledge"]},
+]
+
+# ---- 金标准：复合问题拆分检索（一句话多问 → 逐问独立检索 → all-of 命中） ----
+MULTI_CASES = [
+    {"query": "门票多少钱，酒店有哪些房型", "expect_all": ["门票价格", "酒店信息"]},
+    {"query": "创极速光轮有身高限制吗，东京迪士尼有什么好吃的", "expect_all": ["身高_年龄限制", "东京迪士尼攻略-餐饮"]},
+    {"query": "门票退款的流程是什么，员工票怎么使用", "expect_all": ["退款政策", "员工票使用规则"]},
+    # 领域内 + 领域外混问：门票部分必须照常命中，天气子问不拖垮整体（不触发兜底）
+    {"query": "门票多少钱，明天天气怎么样", "expect_all": ["门票价格"]},
+]
+
 # ---- 金标准：媒体命中（expect_source 匹配 metadata 任意字段值的子串） ----
 MEDIA_CASES = [
     {"query": "给我看看迪士尼邮轮的价格图片", "expect_media": "image", "expect_source": "邮轮价格"},
     {"query": "邮轮价格表有图片吗", "expect_media": "image", "expect_source": "邮轮价格"},
     {"query": "播放汽车剐蹭的视频", "expect_media": "video", "expect_source": "car.mp4"},
+    # 意图识别新增：关键词表漏判的口语表达（旧版连媒体检索都不会触发）
+    {"query": "有迪士尼邮轮的价格表实拍吗", "expect_media": "image", "expect_source": "邮轮价格"},
+    {"query": "剐蹭现场有画面回放吗", "expect_media": "video", "expect_source": "car.mp4"},
+    # 复合问题中的媒体子问：用子问向量检索，不被门票子问稀释
+    {"query": "门票多少钱，顺便给我看看邮轮的图片", "expect_media": "image", "expect_source": "邮轮价格"},
 ]
 
 # ---- 金标准：相关性兜底（领域外问题，知识库不可能有答案，应触发兜底而非硬答） ----
@@ -146,21 +197,64 @@ def evaluate_text(vs, bm25, verbose: bool):
     return rows
 
 
+def evaluate_intent():
+    """意图准确率（每条一次 qwen3.7-flash 调用；API 失败自动降级关键词表）。
+    单问: expect 为 str，比主标签；复合: expect 为 list，比拆出的实质子问题意图序列。"""
+    print(f"\n意图识别评测（{len(INTENT_CASES)} 条，模型 {INTENT_MODEL}）")
+    hits = 0
+    for case in INTENT_CASES:
+        result = classify_intent(case["query"])
+        want = case["expect"]
+        if isinstance(want, str):
+            ok = not result["is_multi"] and result["intent"] == want
+            got = result["intent"]
+        else:
+            got_list = [s["intent"] for s in result["sub_queries"]]
+            ok = got_list == want
+            got = "+".join(got_list) if got_list else "chitchat"
+        hits += ok
+        extra = "" if ok else f"  期望 {want}"
+        print(f"  [{'✓' if ok else '✗'}] {case['query']}  → {got}（{result['source']}）{extra}")
+    print(f"  意图准确率: {hits}/{len(INTENT_CASES)}")
+
+
+def evaluate_multi(vs, bm25):
+    """复合问题拆分检索：一句话多问 → 逐问独立检索 + 席位融合。
+    all-of 命中：每个期望文件都必须出现在最终送入 LLM 的上下文里。"""
+    print(f"\n复合问题评测（{len(MULTI_CASES)} 条，拆分检索 → 席位融合，all-of 命中）")
+    hits = 0
+    for case in MULTI_CASES:
+        intent = classify_intent(case["query"])
+        state = _retrieve(case["query"], vs, bm25, sub_queries=intent.get("sub_queries"))
+        sources = [r["doc"].metadata.get("source", "") for r in state["text_results"]]
+        missing = [e for e in case["expect_all"] if not any(e in s for s in sources)]
+        ok = not missing and not state["gated"]
+        hits += ok
+        detail = "全部命中" if not missing else f"缺: {missing}"
+        if state["gated"]:
+            detail += "｜触发兜底"
+        print(f"  [{'✓' if ok else '✗'}] {case['query']}  子问={len(intent.get('sub_queries', []))}  ({detail})")
+    print(f"  复合命中: {hits}/{len(MULTI_CASES)}")
+
+
 def evaluate_media(vs, bm25):
-    print(f"\n媒体命中评测（{len(MEDIA_CASES)} 条，意图关键词 + 类型过滤召回 + FAISS距离<{MEDIA_DISTANCE_THRESHOLD}）")
+    print(f"\n媒体命中评测（{len(MEDIA_CASES)} 条，意图识别 + 类型过滤召回 + FAISS距离<{MEDIA_DISTANCE_THRESHOLD}）")
     total = hits = 0
     for case in MEDIA_CASES:
         query = case["query"]
         want = case["expect_media"]
-        want_image, want_video = detect_media_intent(query)
-        intent_ok = (want == "image" and want_image) or (want == "video" and want_video)
+        intent = classify_intent(query)
+        # 与流水线同路径：用媒体子问题自己的向量搜（不再用混合原句）
+        media_sub = next((s for s in intent.get("sub_queries", []) if s["intent"] == want), None)
 
-        vec = vs.embeddings.embed_query(query)
-        doc = search_media(vec, vs, want, MEDIA_DISTANCE_THRESHOLD) if intent_ok else None
+        doc = None
+        if media_sub:
+            vec = vs.embeddings.embed_query(media_sub["query"])
+            doc = search_media(vec, vs, want, MEDIA_DISTANCE_THRESHOLD)
 
         hit = False
-        reason = "意图未识别"
-        if intent_ok:
+        reason = f"意图判为 {intent['intent']}"
+        if media_sub:
             if doc:
                 meta_blob = " ".join(str(v) for v in doc.metadata.values())
                 hit = case["expect_source"] in meta_blob
@@ -202,7 +296,9 @@ def main():
     args = parser.parse_args()
 
     vs, bm25 = load_vectorstore()
+    evaluate_intent()
     rows = evaluate_text(vs, bm25, args.verbose)
+    evaluate_multi(vs, bm25)
     evaluate_media(vs, bm25)
     evaluate_gate(vs, bm25, rows)
 
