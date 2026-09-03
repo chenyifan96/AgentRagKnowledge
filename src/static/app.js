@@ -1,9 +1,11 @@
 // 迪士尼 RAG 助手 — 前端聊天逻辑（零依赖）
-// 说明：当前 LLM 无多轮对话记忆，每个问题独立检索回答；历史仅作界面展示。
+// 多轮对话：历史存服务端 SQLite，会话由 httpOnly cookie 自动标识——前端不
+// 持有历史（无法伪造），刷新后从 GET /api/history 恢复，「新对话」换新会话。
 
 const chatEl = document.getElementById('chat');
 const inputEl = document.getElementById('query-input');
 const sendBtn = document.getElementById('send-btn');
+const newChatBtn = document.getElementById('new-chat-btn');
 
 let busy = false;
 
@@ -67,9 +69,14 @@ function buildRetrievalPanel(data) {
     mediaNote += `<div class="media-note">🎬 命中视频：<a href="${media.matched_video.url}" target="_blank" rel="noopener">${media.matched_video.url}</a></div>`;
   }
 
+  const rewriteNote = data.rewritten_query
+    ? `<div class="media-note">✏️ 多轮改写后检索：<code>${data.rewritten_query.replace(/</g, '&lt;')}</code></div>`
+    : '';
+
   return `
     <details class="retrieval">
       <summary>🔍 检索详情 — Top${s ? s.faiss_only + s.bm25_only + s.both : 0} 文本：双路命中 ${s ? s.both : 0} · FAISS ${s ? s.faiss_only : 0} · BM25 ${s ? s.bm25_only : 0}</summary>
+      ${rewriteNote}
       <table>
         <thead><tr>
           <th>#</th><th>来源</th><th>类型</th><th>RRF分数</th><th>FAISS距离</th><th>FAISS排名</th><th>BM25排名</th><th>来源文件</th>
@@ -97,6 +104,7 @@ async function send() {
     const res = await fetch('/api/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      // 只发当前问题：历史在服务端，会话凭 cookie（httpOnly，JS 不可见）自动续接
       body: JSON.stringify({ query }),
     });
     if (!res.ok) {
@@ -150,6 +158,39 @@ async function send() {
     chatEl.scrollTop = chatEl.scrollHeight;
   }
 }
+
+// ---------- 历史恢复与「新对话」 ----------
+
+// 页面加载：从服务端拉回本会话历史（cookie 自动带上），恢复聊天记录
+(async function restoreHistory() {
+  try {
+    const res = await fetch('/api/history');
+    const data = await res.json();
+    if (!data.messages || data.messages.length === 0) return;
+    for (const m of data.messages) {
+      if (m.role === 'user') {
+        addMsg('user', m.content.replace(/&/g, '&amp;').replace(/</g, '&lt;'));
+      } else {
+        addMsg('assistant', renderAnswer(m.content)); // 恢复历史不恢复检索面板（未存储）
+      }
+    }
+    chatEl.scrollTop = chatEl.scrollHeight;
+  } catch { /* 恢复失败不阻塞新对话 */ }
+})();
+
+// 「新对话」：换新会话号（旧记录服务端清除），界面回到欢迎页
+newChatBtn.addEventListener('click', async () => {
+  if (busy) return;
+  try { await fetch('/api/session/reset', { method: 'POST' }); } catch { /* 失败也先清界面 */ }
+  chatEl.innerHTML = `
+    <div class="msg assistant">
+      <div class="bubble">
+        你好！我是迪士尼客服助手 ✨ 关于乐园项目、门票、酒店、餐饮、应急处理等问题都可以问我。
+        回答下方的「检索详情」可以看到每条知识来自 FAISS 向量检索还是 BM25 关键词检索。
+      </div>
+    </div>`;
+  inputEl.focus();
+});
 
 sendBtn.addEventListener('click', send);
 inputEl.addEventListener('keydown', e => { if (e.key === 'Enter') send(); });

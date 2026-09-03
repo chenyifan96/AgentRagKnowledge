@@ -61,6 +61,18 @@ SUBQUERY_TOP_K = 3      # 多子问题时每个子问的文本席位（精排分
                         # 分差仅 ~0.01 的目标文档，实测 3 席才能兜住；单问仍用 TOP_K）
 MAX_CONTEXT_CHUNKS = 6  # 合并后上下文上限（2问×3席=6；3问以上轮转入座，每问保底 2 席）
 
+# 多轮对话：调用方（CLI 内存列表 / Web 服务端 SQLite）持有对话历史，
+# 意图识别结合历史把"它/那/儿童票呢"等指代/省略改写成完整子问题再检索。
+# 此处限制意图识别可见的历史消息条数（6 条 = 3 轮问答），再早的上下文对
+# 改写已无增益。
+HISTORY_MAX_MESSAGES = 6
+
+# Web 端会话历史持久化（src/history_store.py，SQLite）：会话由 httpOnly
+# cookie 标识，历史只含服务端自己记录的轮次（客户端无法伪造注入）。
+HISTORY_DB_PATH = os.path.join(_PROJECT_DIR, "disney_history.db")
+HISTORY_TTL_HOURS = 48          # 会话过期清理（服务启动时执行）
+HISTORY_STORE_PER_SESSION = 100 # 每会话最多保留的消息条数（防无界增长）
+
 # 查询配置
 IMAGE_KEYWORDS = ["图片", "海报", "照片", "看看", "长什么样", "图"]
 VIDEO_KEYWORDS = ["视频", "录像", "影片", "看一下", "播放"]

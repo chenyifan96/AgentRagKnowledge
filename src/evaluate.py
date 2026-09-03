@@ -12,6 +12,7 @@
 同时对比三路: FAISS / BM25 / Hybrid(RRF)，便于观察混合检索的增益或退化。
 意图识别评测每条调一次 qwen3.7-flash（INTENT_ENABLED=False 时为关键词基线）；
 复合问题评测走真实拆分检索链路（意图拆分 → 逐问检索 → 席位融合，all-of 命中）；
+多轮对话评测结合对话历史验证指代消解改写（"儿童票呢"→完整子问题）与检索/兜底行为；
 媒体命中走真实意图路径（媒体子问题向量 + 类型过滤召回 + FAISS 距离阈值，与 rag_pipeline 同逻辑）。
 文本检索与相关性兜底两段不调 LLM。
 
@@ -107,6 +108,41 @@ MULTI_CASES = [
     {"query": "门票退款的流程是什么，员工票怎么使用", "expect_all": ["退款政策", "员工票使用规则"]},
     # 领域内 + 领域外混问：门票部分必须照常命中，天气子问不拖垮整体（不触发兜底）
     {"query": "门票多少钱，明天天气怎么样", "expect_all": ["门票价格"]},
+]
+
+# ---- 金标准：多轮对话（history + 追问 → 指代/省略改写 → 检索） ----
+# expect_intents: 拆出子问的意图序列（顺序敏感，同 INTENT_CASES 的 list 语义）
+# expect_rewrite: 每个关键词都必须出现在至少一条改写子问里（验证指代已还原成完整问句）
+# expect_all:     复用复合问题的 all-of 命中（期望 source 进最终上下文，不触发兜底）
+# expect_media/expect_source: 同 MEDIA_CASES（媒体子问向量 + 距离阈值）
+# expect_gated:   期望触发相关性兜底
+# expect_none:    禁止出现在上下文的 source 子串（检测历史话题泄漏到无关新问题）
+MULTI_TURN_CASES = [
+    # 指代消解：历史问成人票价，追问"儿童票呢？"应改写出含"儿童票"的完整子问题
+    {"history": [("user", "迪士尼门票多少钱一张"),
+                 ("assistant", "上海迪士尼标准票（成人）449元，价格随季节与票种浮动。")],
+     "query": "儿童票呢？",
+     "expect_intents": ["knowledge"], "expect_rewrite": ["儿童票"], "expect_all": ["门票价格"]},
+    # 省略消解 + 媒体：历史聊邮轮，追问"有实拍照片吗"应改写含"邮轮"且判 image
+    {"history": [("user", "介绍一下迪士尼邮轮"),
+                 ("assistant", "迪士尼邮轮是海上巡游主题的度假体验，设有多条航线与船上活动。")],
+     "query": "长什么样，有实拍照片吗",
+     "expect_intents": ["image"], "expect_rewrite": ["邮轮"], "expect_media": "image", "expect_source": "邮轮"},
+    # 多轮 + 复合拆分：历史聊邮轮，追问"多少钱，有照片吗"应拆出都含"邮轮"的两条子问
+    {"history": [("user", "迪士尼邮轮好玩吗"),
+                 ("assistant", "迪士尼邮轮提供海上巡游度假体验，船上有多项娱乐活动与餐饮。")],
+     "query": "那多少钱，有照片吗",
+     "expect_intents": ["knowledge", "image"], "expect_rewrite": ["邮轮"]},
+    # 历史话题不泄漏：历史聊门票，当前换话题问天气 → 改写会带上"迪士尼"语境（知识库
+    # 确有"演出因恶劣天气调整"等内容，属领域边缘，不强断兜底），但绝不能召回门票内容
+    {"history": [("user", "迪士尼门票多少钱"),
+                 ("assistant", "上海迪士尼标准票449元。")],
+     "query": "明天天气怎么样",
+     "expect_intents": ["knowledge"], "expect_none": ["门票价格"]},
+    # 空 history 单轮回归保护（传空历史与不传行为一致）
+    {"history": [],
+     "query": "迪士尼门票多少钱一张",
+     "expect_intents": ["knowledge"], "expect_rewrite": ["门票"], "expect_all": ["门票价格"]},
 ]
 
 # ---- 金标准：媒体命中（expect_source 匹配 metadata 任意字段值的子串） ----
@@ -237,6 +273,61 @@ def evaluate_multi(vs, bm25):
     print(f"  复合命中: {hits}/{len(MULTI_CASES)}")
 
 
+def evaluate_multi_turn(vs, bm25):
+    """多轮对话：history + 追问 → 意图识别指代消解改写 → 检索验证。
+
+    三类断言：改写出的子问含期望实体词（指代已还原）、意图序列正确、
+    检索命中期望来源 / 兜底行为符合预期。"""
+    print(f"\n多轮对话评测（{len(MULTI_TURN_CASES)} 条，指代消解改写 → 检索）")
+    hits = 0
+    for case in MULTI_TURN_CASES:
+        intent = classify_intent(case["query"], history=case["history"] or None)
+        subs = intent.get("sub_queries", [])
+        intents = [s["intent"] for s in subs]
+        blob = "；".join(s["query"] for s in subs)  # 全部改写子问拼接，供关键词断言
+        problems = []
+
+        if intents != case.get("expect_intents"):
+            problems.append(f"意图={intents}")
+        for kw in case.get("expect_rewrite", []):
+            if kw not in blob:
+                problems.append(f"改写缺'{kw}'")
+
+        if "expect_all" in case or "expect_none" in case:
+            state = _retrieve(case["query"], vs, bm25, sub_queries=subs)
+            sources = [r["doc"].metadata.get("source", "") for r in state["text_results"]]
+            missing = [e for e in case.get("expect_all", []) if not any(e in s for s in sources)]
+            if missing:
+                problems.append(f"检索缺{missing}")
+            if "expect_all" in case and state["gated"]:
+                problems.append("触发兜底")
+            leaked = [e for e in case.get("expect_none", []) if any(e in s for s in sources)]
+            if leaked:
+                problems.append(f"历史话题泄漏{leaked}")
+
+        if case.get("expect_gated"):
+            state = _retrieve(case["query"], vs, bm25, sub_queries=subs)
+            if not state["gated"]:
+                problems.append("历史引入误召回（未兜底）")
+
+        if "expect_media" in case:
+            want = case["expect_media"]
+            media_sub = next((s for s in subs if s["intent"] == want), None)
+            doc = None
+            if media_sub:
+                vec = vs.embeddings.embed_query(media_sub["query"])
+                doc = search_media(vec, vs, want, MEDIA_DISTANCE_THRESHOLD)
+            if not (doc and case["expect_source"] in " ".join(str(v) for v in doc.metadata.values())):
+                problems.append("媒体未命中")
+
+        ok = not problems
+        hits += ok
+        hist_hint = f"历史:{case['history'][0][1][:10]}…" if case["history"] else "(单轮)"
+        detail = "; ".join(problems) if problems else f"通过, 改写={blob[:30] or '(寒暄)'}"
+        print(f"  [{'✓' if ok else '✗'}] [{hist_hint}] {case['query']}  ({detail})")
+    print(f"  多轮通过: {hits}/{len(MULTI_TURN_CASES)}")
+
+
 def evaluate_media(vs, bm25):
     print(f"\n媒体命中评测（{len(MEDIA_CASES)} 条，意图识别 + 类型过滤召回 + FAISS距离<{MEDIA_DISTANCE_THRESHOLD}）")
     total = hits = 0
@@ -299,6 +390,7 @@ def main():
     evaluate_intent()
     rows = evaluate_text(vs, bm25, args.verbose)
     evaluate_multi(vs, bm25)
+    evaluate_multi_turn(vs, bm25)
     evaluate_media(vs, bm25)
     evaluate_gate(vs, bm25, rows)
 

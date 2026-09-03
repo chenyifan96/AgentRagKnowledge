@@ -206,10 +206,15 @@ def _chitchat_state(intent: dict) -> dict:
     }
 
 
-def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
+def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever, history: list | None = None) -> dict:
     """完整 RAG 流水线（阻塞版）：意图识别 → 向量化 → 混合检索 → 精排 → 相关性兜底 → 媒体匹配 → LLM 生成。
 
     寒暄（chitchat）在意图识别后直接返回回应，跳过检索与主 LLM。
+
+    history: [(role, text), ...]（role: "user"/"assistant"），多轮对话时由调用方传入
+    最近 HISTORY_MAX_MESSAGES 条。意图识别结合历史做指代消解（"儿童票呢"→"迪士尼
+    儿童票价格"），改写出的完整子问题驱动检索；回答阶段的问题也用改写后的完整问句
+    （裸追问"为什么呢？"即使检索对了，主 LLM 也需要知道在问什么）。不传即单轮行为。
 
     返回结构化结果（不打印日志），供 CLI 与 Web 端共用：
     {
@@ -222,7 +227,7 @@ def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
         "intent": dict | None,          # 意图识别结果 {intent, rewritten_query, reply, source}
     }
     """
-    intent = classify_intent(query)
+    intent = classify_intent(query, history)
     if intent["intent"] == "chitchat":
         return _final_result(intent["reply"] or CHITCHAT_FALLBACK_REPLY, _chitchat_state(intent))
 
@@ -231,25 +236,28 @@ def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever) -> dict:
     if state["gated"]:
         answer = NO_CONTEXT_ANSWER
     else:
+        # 多轮时用改写后的完整问句（子问题"；"连接）；单轮保持原句（行为零漂移）
+        question = (intent.get("rewritten_query") or query) if history else query
         answer = _build_chain().invoke({
             "context": _build_context(state["text_results"]),
-            "question": query,
+            "question": question,
         })
     answer = _append_media(answer, state["matched_image"], state["matched_video"])
     return _final_result(answer, state)
 
 
-def rag_pipeline_stream(query: str, vectorstore: FAISS, bm25_retriever):
+def rag_pipeline_stream(query: str, vectorstore: FAISS, bm25_retriever, history: list | None = None):
     """流式 RAG 流水线（Web 端用）：LLM 回答逐块产出。
 
     寒暄（chitchat）在意图识别后直接推送回应并结束，跳过检索与主 LLM。
+    history 参数含义同 rag_pipeline（多轮指代消解）。
 
     依次 yield 事件 dict（由 Web 层序列化为 NDJSON）：
       {"type": "meta",  "gated": bool, "intent": str}   检索完成，先告知是否触发兜底与意图
       {"type": "delta", "text": str}                    回答文本增量（含末尾媒体追加）
       {"type": "done",  "result": dict}                 结束，附与 rag_pipeline 同构的结果
     """
-    intent = classify_intent(query)
+    intent = classify_intent(query, history)
     if intent["intent"] == "chitchat":
         answer = intent["reply"] or CHITCHAT_FALLBACK_REPLY
         yield {"type": "meta", "gated": False, "intent": "chitchat"}
@@ -265,10 +273,11 @@ def rag_pipeline_stream(query: str, vectorstore: FAISS, bm25_retriever):
         answer = NO_CONTEXT_ANSWER
         yield {"type": "delta", "text": answer}
     else:
+        question = (intent.get("rewritten_query") or query) if history else query
         parts = []
         for chunk in _build_chain().stream({
             "context": _build_context(state["text_results"]),
-            "question": query,
+            "question": question,
         }):
             parts.append(chunk)
             yield {"type": "delta", "text": chunk}
@@ -287,9 +296,9 @@ def rag_pipeline_stream(query: str, vectorstore: FAISS, bm25_retriever):
     yield {"type": "done", "result": _final_result(answer, state)}
 
 
-def rag_ask(query: str, vectorstore: FAISS, bm25_retriever) -> str:
-    """CLI 入口：跑流水线并打印意图与检索日志，返回回答文本。"""
-    r = rag_pipeline(query, vectorstore, bm25_retriever)
+def rag_ask(query: str, vectorstore: FAISS, bm25_retriever, history: list | None = None) -> str:
+    """CLI 入口：跑流水线并打印意图与检索日志，返回回答文本。history 为多轮历史。"""
+    r = rag_pipeline(query, vectorstore, bm25_retriever, history=history)
     it = r.get("intent") or {}
     extra = f" 改写: {it['rewritten_query']}" if it.get("rewritten_query") else ""
     print(f"[意图] {it.get('intent', '?')}（{it.get('source', '?')}）{extra}")
@@ -300,8 +309,9 @@ def rag_ask(query: str, vectorstore: FAISS, bm25_retriever) -> str:
 
 if __name__ == "__main__":
     vs, bm25 = load_vectorstore()
-    print("\n迪士尼RAG助手已就绪，输入问题开始查询（输入 quit 退出）\n")
+    print("\n迪士尼RAG助手已就绪，输入问题开始查询（输入 quit 退出，支持多轮追问）\n")
 
+    history = []  # [("user", 问), ("assistant", 答), ...]，意图识别取最近 HISTORY_MAX_MESSAGES 条
     while True:
         try:
             query = input("> ").strip()
@@ -313,5 +323,8 @@ if __name__ == "__main__":
         if query.lower() == "quit":
             print("再见！")
             break
-        answer = rag_ask(query, vs, bm25)
+        answer = rag_ask(query, vs, bm25, history=history)
         print(f"\n{answer}\n")
+        # 本轮结束后才入史（当前问题不该出现在自己的改写上下文里）
+        history.append(("user", query))
+        history.append(("assistant", answer))

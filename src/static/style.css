@@ -48,6 +48,21 @@ body {
 
 .subtitle { font-size: 12px; opacity: 0.85; margin-top: 2px; }
 
+/* 「新对话」按钮：贴 header 右侧（margin-left:auto 撑开） */
+.new-chat-btn {
+  margin-left: auto;
+  padding: 7px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.new-chat-btn:hover { background: rgba(255, 255, 255, 0.28); }
+
 /* ---------- 消息区 ---------- */
 
 .chat {

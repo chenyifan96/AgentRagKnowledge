@@ -42,6 +42,7 @@ from config import (
     INTENT_TIMEOUT,
     INTENT_ENABLED,
     MAX_SUB_QUERIES,
+    HISTORY_MAX_MESSAGES,
     IMAGE_KEYWORDS,
     VIDEO_KEYWORDS,
 )
@@ -123,15 +124,16 @@ def _parse_json(text: str) -> dict:
 def classify_intent(query: str, history: list | None = None) -> dict:
     """意图四分类。
 
-    history: [(role, text), ...]（role: "user"/"assistant"），多轮对话（backlog #3）
-    预留——传入时改写指令升级为结合历史还原指代；不传即单轮行为。
+    history: [(role, text), ...]（role: "user"/"assistant"），多轮对话时由调用方
+    （CLI 循环 / Web 前端）传入最近 HISTORY_MAX_MESSAGES 条；模型结合历史把
+    "它/那/儿童票呢"等指代省略改写成完整子问题再检索。不传即单轮行为。
     """
     if not INTENT_ENABLED:
         return _keyword_fallback(query)
 
     messages = [("system", _SYSTEM_PROMPT)] + list(_FEW_SHOT)
     if history:
-        lines = [f"{'用户' if role == 'user' else '助手'}: {t}" for role, t in history[-6:]]
+        lines = [f"{'用户' if role == 'user' else '助手'}: {t}" for role, t in history[-HISTORY_MAX_MESSAGES:]]
         messages.append(("human", _INTENT_PROMPTS["history_template"].format(
             history="\n".join(lines), query=query)))
     else:
