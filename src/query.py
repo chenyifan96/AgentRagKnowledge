@@ -28,9 +28,13 @@ from config import (
 )
 from embeddings import DashScopeMultiModalEmbeddings
 from intent import classify_intent, CHITCHAT_FALLBACK_REPLY
+from prompt_loader import load_prompt
 from retriever import (
     load_bm25, hybrid_search, print_retrieval_log, search_media, rerank_results, _chunk_key,
 )
+
+# 回答生成提示词集中在 src/prompts/answer.yaml，改提示词不用动代码
+_ANSWER_PROMPTS = load_prompt("answer")
 
 # 相关性兜底的标准话术（与 system prompt 规则 2 口径一致）
 NO_CONTEXT_ANSWER = (
@@ -139,25 +143,17 @@ def _retrieve(query: str, vectorstore: FAISS, bm25_retriever, sub_queries: list 
 
 
 def _build_chain():
-    """LCEL 链: prompt → llm → string"""
+    """LCEL 链: prompt → llm → string（提示词在 src/prompts/answer.yaml）"""
     prompt = ChatPromptTemplate.from_messages([
-        ("system",
-            "你是一个迪士尼客服助手。请严格遵守以下规则：\n"
-            "1. 仅根据[背景知识]中的内容回答用户问题，禁止编造背景知识中没有的信息；\n"
-            "2. 如果背景知识不足以回答，请如实告知暂时缺少相关资料，"
-            "并建议用户咨询园区演职人员或迪士尼官方渠道；\n"
-            "3. 始终保持迪士尼客服的友好、热情语气；\n"
-            "4. 如果用户的问题包含多个子问题，请逐问作答；"
-            "背景知识不足以回答的子问题，单独就该子问题如实说明缺少资料。"
-        ),
-        ("user",
-            "[背景知识]\n{context}\n[用户问题]\n{question}"
-        ),
+        ("system", _ANSWER_PROMPTS["system"]),
+        ("user", _ANSWER_PROMPTS["user_template"]),
     ])
     llm = ChatOpenAI(
         model=LLM_MODEL,
         api_key=DASHSCOPE_API_KEY,
         base_url=LLM_BASE_URL,
+        # qwen3.x 默认开思考模式，长上下文回答要 18~27s；关掉后秒级返回
+        extra_body={"enable_thinking": False},
     )
     return prompt | llm | StrOutputParser()
 

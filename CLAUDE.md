@@ -43,11 +43,15 @@ Pipeline: `build_index.py` (ingest → indexes) then `query.py` (intent recognit
 ```
 src/
 ├── config.py              # 统一配置（路径、模型、chunk参数、关键词、混合检索参数）
+├── prompts/               # 提示词集中管理（YAML，prompt_loader 加载，进程内缓存需重启生效）
+│   ├── intent.yaml         # 意图识别：system + few-shot + 多轮 history 模板
+│   └── answer.yaml         # 回答生成：system + user 模板
 ├── embeddings.py           # DashScopeMultiModalEmbeddings（LangChain Embeddings + 图片/视频扩展）
 ├── loaders.py              # 文档解析器（.docx/.doc/.pdf/.pptx/.md → 纯文本）
 ├── retriever.py            # BM25 检索器 + RRF 融合 + rerank 重排 + 媒体类型过滤召回
 ├── reranker.py             # gte-rerank-v2 精排（cross-encoder，失败降级回 RRF 顺序）
-├── intent.py               # 意图识别（qwen3.7-flash 四分类 + 查询规范化 + 复合问题拆分；失败降级关键词表）
+├── intent.py               # 意图识别（qwen3.7-flash 四分类 + 查询规范化 + 复合问题拆分；失败降级关键词表；提示词在 prompts/intent.yaml）
+├── prompt_loader.py        # 提示词加载器（yaml.safe_load + 进程内缓存）
 ├── mineru_parse.py         # MinerU 云端 PDF 深度解析（一次性，扫描件/版面错乱 → 同名 .md）
 ├── build_index.py          # 构建索引（FAISS + BM25，双索引同目录保存）
 ├── query.py                # 交互查询（加载双索引 → 混合检索 → LCEL 链）
@@ -68,11 +72,11 @@ disney_index/                # FAISS (index.faiss/index.pkl) + BM25 (bm25_index.
 
 ### Query flow (query.py)
 
-0. **Intent recognition** (`intent.classify_intent`, qwen3.7-flash with `enable_thinking=False`, ~0.6s): decomposes the query into 1..`MAX_SUB_QUERIES` sub-questions, each labeled `knowledge` / `image` / `video`; pure chitchat short-circuits (the intent call's `reply`, or `CHITCHAT_FALLBACK_REPLY`, is returned without retrieval or the main LLM); a greeting mixed with a real question is dropped by normalization. `history` param is plumbed for future multi-turn coreference rewriting. API failure/timeout/bad JSON degrades to the legacy keyword lists (`detect_media_intent`, `IMAGE_KEYWORDS`/`VIDEO_KEYWORDS` — single sub-query, no decomposition); `INTENT_ENABLED=False` forces keyword behavior. Note: cheaper legacy tiers (qwen-flash/turbo/plus) are 403 on this account (free quota exhausted) — qwen3.7-flash works.
+0. **Intent recognition** (`intent.classify_intent`, qwen3.7-flash with `enable_thinking=False`, ~0.6s): decomposes the query into 1..`MAX_SUB_QUERIES` sub-questions, each labeled `knowledge` / `image` / `video`; pure chitchat short-circuits (the intent call's `reply`, or `CHITCHAT_FALLBACK_REPLY`, is returned without retrieval or the main LLM); a greeting mixed with a real question is dropped by normalization. `history` param is plumbed for future multi-turn coreference rewriting. API failure/timeout/bad JSON degrades to the legacy keyword lists (`detect_media_intent`, `IMAGE_KEYWORDS`/`VIDEO_KEYWORDS` — single sub-query, no decomposition); `INTENT_ENABLED=False` forces keyword behavior. Note: legacy tiers (qwen-flash/turbo/plus) and qwen3.7-plus are 403 on this account (free quota exhausted) — qwen3.7-flash (intent) and qwen3.8-flash (answer) work.
 1. **Per-sub-query retrieval** in `_retrieve`: each sub-question runs embed → `hybrid_search` → `rerank_results` independently. Single sub-query = exact legacy behavior (`TOP_K` seats, whole-query gate). Multiple sub-queries = `SUBQUERY_TOP_K` (3) seats each, per-sub relevance floor (chunks below `RERANK_RELEVANCE_THRESHOLD` don't take seats, so an off-domain sub-question like 天气 can't pollute context), round-robin merge (`1a,2a,1b,2b,...`) with chunk-level dedup capped at `MAX_CONTEXT_CHUNKS` (6) so no sub-question is starved. Gate for multi = merged context empty; a compound with one in-domain + one OOD part still answers the in-domain half. `rerank_results` re-orders the top `RERANK_CANDIDATES` text candidates with DashScope `gte-rerank-v2` (cross-encoder; the account has no access to legacy `gte-rerank` — 403). Rerank failure degrades gracefully to RRF order. Single-query gate: best rerank score below `RERANK_RELEVANCE_THRESHOLD` (0.15; calibrated on this KB — 30 in-domain queries scored [0.20, 0.92], 8 out-of-domain [0.006, 0.12]) or no text candidates → short-circuits to `NO_CONTEXT_ANSWER` **without calling the LLM** (media matches still appended; result carries `gated: True`; no gating when rerank is unavailable). → `print_retrieval_log`.
 2. Top text chunks become LLM context (each tagged `关于: <sub-question>` when multi; system prompt rule 4 tells the LLM to answer each sub-question separately and admit missing knowledge per sub-question); media handled separately:
    - Media match runs a separate type-filtered FAISS search (`search_media`) over the whole index, **embedded from the media sub-question's own query** (not the blended original), gated by **raw FAISS L2 distance < `MEDIA_DISTANCE_THRESHOLD` (3.0)** — cross-modal distances (~1.5) are systematically larger than text-text (~0.55), so media can never appear in the text-dominated hybrid Top-K and must not be filtered out of `hybrid_search` results. Matched media is appended to the answer as file path / video URL.
-3. LCEL chain: `ChatPromptTemplate | ChatOpenAI | StrOutputParser`. `ChatOpenAI` uses DashScope's OpenAI-compatible endpoint (`qwen3.7-plus`). `rag_pipeline` is the blocking path (CLI, `/api/chat`); `rag_pipeline_stream` is a generator yielding `meta`/`delta`/`done` events for the NDJSON stream endpoint `/api/chat/stream` (web frontend types the answer progressively). Both share `_retrieve`/`_build_chain`/`_append_media`.
+3. LCEL chain: `ChatPromptTemplate | ChatOpenAI | StrOutputParser`. `ChatOpenAI` uses DashScope's OpenAI-compatible endpoint (`LLM_MODEL`, currently `qwen3.8-flash`) with `enable_thinking=False` — qwen3.x thinking mode adds 4~13s of reasoning tokens; both LLM calls in the pipeline (intent + answer) have it disabled. `rag_pipeline` is the blocking path (CLI, `/api/chat`); `rag_pipeline_stream` is a generator yielding `meta`/`delta`/`done` events for the NDJSON stream endpoint `/api/chat/stream` (web frontend types the answer progressively). Both share `_retrieve`/`_build_chain`/`_append_media`.
 
 ### Multi-modal ingestion (build_index.py)
 

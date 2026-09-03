@@ -51,44 +51,15 @@ INTENT_LABELS = ("knowledge", "image", "video", "chitchat")
 # LLM 判定 chitchat 但没给回应时的兜底话术
 CHITCHAT_FALLBACK_REPLY = "亲爱的游客您好！很高兴为您服务，请问有什么可以帮您？"
 
-_SYSTEM_PROMPT = """你是迪士尼乐园客服系统的查询意图分类器。分析用户输入，只输出一个 JSON 对象，禁止输出任何其他文字。
+# 提示词集中在 src/prompts/intent.yaml（system + few-shot + 多轮模板），改提示词不用动代码
+from prompt_loader import load_prompt
 
-任务：把用户输入拆分为一个或多个独立的子问题，并给每个子问题标注意图标签。
-
-标签定义：
-- knowledge：咨询迪士尼相关知识（门票、游玩项目、酒店、邮轮、退改规则、公司信息等），不要求配图配视频
-- image：用户明确想看图片/照片/海报/实拍，希望回答附上图片
-- video：用户明确想看视频/录像/画面，希望回答附上视频
-- chitchat：问候、感谢、道别、询问助手身份等闲聊客套，不构成知识咨询
-
-拆分与判断规则：
-- 输入只含一个问题时，sub_queries 只有一条
-- 含多个独立问题（如"门票多少钱，酒店有哪些房型"）时，每问一条，按出现顺序排列，最多 4 条
-- 寒暄伴随真实问题时忽略寒暄（"你好，年票怎么办理" → 只有一条 knowledge）
-- 整句只有寒暄时，sub_queries 为一条 chitchat（query 为空字符串）
-- "看看/看一下/瞅一眼"常只是口语语气，目的是问信息（如"看看门票多少钱"）→ knowledge
-- 用户明确想看到视觉素材（"有实拍吗""长什么样""有照片吗"）→ image
-- 拿不准是否要媒体素材时，一律选 knowledge
-
-输出 JSON 两个字段：
-- "sub_queries"：数组，每项 {"intent": 标签, "query": 该子问题去口水词后的规范问句（chitchat 为空字符串）}
-- "reply"：仅当 sub_queries 只有一条 chitchat 时给一句简短热情的客服回应，其他情况为空字符串"""
-
-# few-shot：四类各一例 + 寒暄混搭 + 复合拆分，重点教「含"看看"但目的是问信息」反例
-_FEW_SHOT = [
-    ("human", "看看门票多少钱"),
-    ("ai", '{"sub_queries": [{"intent": "knowledge", "query": "迪士尼门票价格"}], "reply": ""}'),
-    ("human", "邮轮长什么样？想瞅一眼"),
-    ("ai", '{"sub_queries": [{"intent": "image", "query": "迪士尼邮轮外观照片"}], "reply": ""}'),
-    ("human", "有没有汽车剐蹭的录像"),
-    ("ai", '{"sub_queries": [{"intent": "video", "query": "汽车剐蹭视频"}], "reply": ""}'),
-    ("human", "你好呀，在吗"),
-    ("ai", '{"sub_queries": [{"intent": "chitchat", "query": ""}], "reply": "亲爱的游客您好！很高兴为您服务，请问有什么可以帮您？"}'),
-    ("human", "你好，年票怎么办理"),
-    ("ai", '{"sub_queries": [{"intent": "knowledge", "query": "迪士尼年票办理方法"}], "reply": ""}'),
-    ("human", "门票多少钱，顺便给我看看邮轮的图片"),
-    ("ai", '{"sub_queries": [{"intent": "knowledge", "query": "迪士尼门票价格"}, {"intent": "image", "query": "迪士尼邮轮图片"}], "reply": ""}'),
-]
+_INTENT_PROMPTS = load_prompt("intent")
+_SYSTEM_PROMPT = _INTENT_PROMPTS["system"]
+# yaml 每项 {human, ai} → 摊平成 langchain 消息元组列表 [("human", 文本), ("ai", 文本), ...]
+_FEW_SHOT = [msg
+             for ex in _INTENT_PROMPTS["few_shot"]
+             for msg in (("human", ex["human"]), ("ai", ex["ai"]))]
 
 _llm = None
 
@@ -161,10 +132,8 @@ def classify_intent(query: str, history: list | None = None) -> dict:
     messages = [("system", _SYSTEM_PROMPT)] + list(_FEW_SHOT)
     if history:
         lines = [f"{'用户' if role == 'user' else '助手'}: {t}" for role, t in history[-6:]]
-        messages.append(("human",
-            "[对话历史]\n" + "\n".join(lines)
-            + f"\n\n[当前输入]\n{query}"
-            + "\n\n（当前输入中的\"它/那/这个\"等指代，rewritten_query 需结合历史还原成完整问句）"))
+        messages.append(("human", _INTENT_PROMPTS["history_template"].format(
+            history="\n".join(lines), query=query)))
     else:
         messages.append(("human", query))
 

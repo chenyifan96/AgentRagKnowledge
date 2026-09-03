@@ -16,7 +16,7 @@ INDEX_PATH = os.path.join(_PROJECT_DIR, "disney_index")
 
 # 模型
 MULTIMODAL_EMBEDDING_MODEL = "tongyi-embedding-vision-plus"
-LLM_MODEL = "qwen3.7-plus"
+LLM_MODEL = "qwen3.8-flash"  # qwen3.7-plus 免费额度已耗尽（403 FreeTierOnly）
 LLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 # 文本切分
