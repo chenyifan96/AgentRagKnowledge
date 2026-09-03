@@ -26,9 +26,11 @@ export MINERU_API_KEY=xxx
 # Run interactive query/RAG pipeline (输入 quit 退出)
 .venv/bin/python src/query.py
 
-# Run evaluation (intent accuracy + hit@k / MRR + media hits + OOD gating;
-# intent & media sections call qwen3.7-flash, text/gate sections are LLM-free)
+# Run evaluation (intent accuracy + hit@k / MRR + composite/multi-turn/media hits + OOD gating;
+# intent & media sections call qwen3.7-flash; --live adds a "真实链路" column that retrieves with the
+# intent-rewritten query for each text case, measuring the production path's MRR)
 .venv/bin/python src/evaluate.py
+.venv/bin/python src/evaluate.py --live
 
 # Install dependencies
 .venv/bin/pip install -r requirements.txt

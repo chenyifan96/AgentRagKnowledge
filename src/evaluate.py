@@ -4,6 +4,8 @@
 用法:
     python src/evaluate.py           # 全量评测
     python src/evaluate.py -v        # 额外打印每条的 Hybrid Top-3 来源
+    python src/evaluate.py --live    # 文本检索加"真实链路"列：用意图改写后的查询检索
+                                    #（线上真正跑的路径；会额外调意图模型 32 次）
 
 指标（仅统计文本 chunk）:
     hit@k — 期望来源文件出现在 Top-k 文本结果中
@@ -14,7 +16,9 @@
 复合问题评测走真实拆分检索链路（意图拆分 → 逐问检索 → 席位融合，all-of 命中）；
 多轮对话评测结合对话历史验证指代消解改写（"儿童票呢"→完整子问题）与检索/兜底行为；
 媒体命中走真实意图路径（媒体子问题向量 + 类型过滤召回 + FAISS 距离阈值，与 rag_pipeline 同逻辑）。
-文本检索与相关性兜底两段不调 LLM。
+文本检索与相关性兜底两段默认不调 LLM（--live 时文本段额外调意图模型取改写查询）。
+"真实链路"列 = 每条 TEXT_CASE 先 classify_intent、用其首个子问改写查询做 hybrid+rerank——
+即 rag_pipeline 真正送检索的查询，衡量意图改写对检索的增益/退化。
 
 金标准集基于知识库实际文件编写（期望来源为 source 子串，允许多个候选）。
 """
@@ -179,9 +183,12 @@ def _hit_rank(text_docs, expects) -> int | None:
     return None
 
 
-def evaluate_text(vs, bm25, verbose: bool):
-    print(f"\n文本检索评测（{len(TEXT_CASES)} 条，指标仅统计文本 chunk）")
+def evaluate_text(vs, bm25, verbose: bool, live: bool = False):
+    print(f"\n文本检索评测（{len(TEXT_CASES)} 条，指标仅统计文本 chunk）"
+          + ("，含真实链路 +改写 列" if live else ""))
     header = f"{'#':<3} {'问题':<24} {'FAISS':<7} {'BM25':<7} {'Hybrid':<7} {'+Rerank':<8}"
+    if live:
+        header += f"{'+改写':<9}"
     print(header)
     print("-" * len(header))
 
@@ -216,20 +223,44 @@ def evaluate_text(vs, bm25, verbose: bool):
             "rerank": _hit_rank(rerank_docs, expects),
             "best_rerank": best_rerank,
         }
+
+        # 真实链路：用意图改写后的查询检索（与 rag_pipeline 单子问路径一致）。
+        # 改写出错/寒暄无子问时记 ×，不阻断整条评测。
+        if live:
+            intent = classify_intent(query)
+            subs = intent.get("sub_queries") or []
+            rq = subs[0]["query"] if subs and subs[0].get("query") else None
+            if rq:
+                rvec = embeddings.embed_query(rq)
+                rd = [r["doc"] for r in rerank_results(rq, hybrid_search(rq, rvec, vs, bm25))
+                      if r["doc"].metadata.get("type") == "text"]
+                row["live"] = _hit_rank(rd, expects)
+            else:
+                row["live"] = None
+
         rows.append(row)
         fmt = lambda r: str(r) if r is not None else "×"
-        print(f"{len(rows):<3} {query[:24]:<24} {fmt(row['faiss']):<7} {fmt(row['bm25']):<7} {fmt(row['hybrid']):<7} {fmt(row['rerank']):<8}")
+        line = f"{len(rows):<3} {query[:24]:<24} {fmt(row['faiss']):<7} {fmt(row['bm25']):<7} {fmt(row['hybrid']):<7} {fmt(row['rerank']):<8}"
+        if live:
+            line += f"{fmt(row['live']):<9}"
+        print(line)
         if verbose:
             for i, d in enumerate(hybrid_docs[:3], start=1):
                 print(f"      Top{i}: {d.metadata.get('source', '?')}")
 
     print("-" * len(header))
-    for key in ("faiss", "bm25", "hybrid", "rerank"):
+    keys = ("faiss", "bm25", "hybrid", "rerank") + (("live",) if live else ())
+    labels = {"faiss": "FAISS ", "bm25": "BM25  ", "hybrid": "Hybrid", "rerank": "+Rerank",
+              "live": "+改写"}
+    for key in keys:
         hit3 = sum(1 for r in rows if r[key] is not None and r[key] <= 3)
         hit5 = sum(1 for r in rows if r[key] is not None and r[key] <= 5)
         mrr = sum(1 / r[key] for r in rows if r[key]) / len(rows)
-        label = {"faiss": "FAISS ", "bm25": "BM25  ", "hybrid": "Hybrid", "rerank": "+Rerank"}[key]
-        print(f"  {label}  hit@3={hit3}/{len(rows)}  hit@5={hit5}/{len(rows)}  MRR={mrr:.3f}")
+        print(f"  {labels[key]}  hit@3={hit3}/{len(rows)}  hit@5={hit5}/{len(rows)}  MRR={mrr:.3f}")
+    if live:
+        def _mrr(k):
+            return sum(1 / r[k] for r in rows if r[k]) / len(rows)
+        print(f"  → 原话+Rerank MRR {_mrr('rerank'):.3f}  vs  改写(真实链路) MRR {_mrr('live'):.3f}")
     return rows
 
 
@@ -382,13 +413,15 @@ def evaluate_gate(vs, bm25, text_rows):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="检索质量评测（不调 LLM）")
+    parser = argparse.ArgumentParser(description="检索质量评测（默认文本/兜底段不调 LLM）")
     parser.add_argument("-v", "--verbose", action="store_true", help="打印每条的 Hybrid Top-3 来源")
+    parser.add_argument("--live", action="store_true",
+                        help="文本检索加'真实链路'列：用意图改写后查询检索（额外调意图模型）")
     args = parser.parse_args()
 
     vs, bm25 = load_vectorstore()
     evaluate_intent()
-    rows = evaluate_text(vs, bm25, args.verbose)
+    rows = evaluate_text(vs, bm25, args.verbose, live=args.live)
     evaluate_multi(vs, bm25)
     evaluate_multi_turn(vs, bm25)
     evaluate_media(vs, bm25)
