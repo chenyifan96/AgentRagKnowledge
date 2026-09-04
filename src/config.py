@@ -19,6 +19,11 @@ MULTIMODAL_EMBEDDING_MODEL = "tongyi-embedding-vision-plus"
 LLM_MODEL = "qwen3.8-flash"  # qwen3.7-plus 免费额度已耗尽（403 FreeTierOnly）
 LLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
+# 两段式 COT（内部核对→最终回答，见 query.py）：默认关保持现状，试 export ANSWER_COT=1。
+# 回答生成段先让模型产出"证据核对"再生成面向游客的话术；意图识别始终
+# enable_thinking=False，不参与此开关（不引入厂商原生思考通道）。
+ANSWER_COT_ENABLED = os.getenv("ANSWER_COT", "0") == "1"
+
 # 文本切分
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 50

@@ -73,9 +73,16 @@ function buildRetrievalPanel(data) {
     ? `<div class="media-note">✏️ 多轮改写后检索：<code>${data.rewritten_query.replace(/</g, '&lt;')}</code></div>`
     : '';
 
+  // 两段式 COT 的内部核对（pass 1）结果：纯文本转义后折叠展示，不进答案气泡
+  const analysisNote = data.analysis
+    ? `<details class="analysis"><summary>🧠 内部核对（COT）</summary><div>${data.analysis
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div></details>`
+    : '';
+
   return `
     <details class="retrieval">
       <summary>🔍 检索详情 — Top${s ? s.faiss_only + s.bm25_only + s.both : 0} 文本：双路命中 ${s ? s.both : 0} · FAISS ${s ? s.faiss_only : 0} · BM25 ${s ? s.bm25_only : 0}</summary>
+      ${analysisNote}
       ${rewriteNote}
       <table>
         <thead><tr>

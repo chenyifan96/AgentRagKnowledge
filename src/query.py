@@ -15,6 +15,7 @@ from langchain_core.output_parsers import StrOutputParser
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from config import (
+    ANSWER_COT_ENABLED,
     DASHSCOPE_API_KEY,
     INDEX_PATH,
     LLM_MODEL,
@@ -35,6 +36,8 @@ from retriever import (
 
 # 回答生成提示词集中在 src/prompts/answer.yaml，改提示词不用动代码
 _ANSWER_PROMPTS = load_prompt("answer")
+# 两段式 COT 的 pass 1 内部核对提示词（src/prompts/analyze.yaml）
+_ANALYZE_PROMPTS = load_prompt("analyze")
 
 # 相关性兜底的标准话术（与 system prompt 规则 2 口径一致）
 NO_CONTEXT_ANSWER = (
@@ -142,20 +145,46 @@ def _retrieve(query: str, vectorstore: FAISS, bm25_retriever, sub_queries: list 
     }
 
 
-def _build_chain():
-    """LCEL 链: prompt → llm → string（提示词在 src/prompts/answer.yaml）"""
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", _ANSWER_PROMPTS["system"]),
-        ("user", _ANSWER_PROMPTS["user_template"]),
-    ])
-    llm = ChatOpenAI(
+def _make_llm() -> ChatOpenAI:
+    """回答段 LLM（两段式 COT 的两个 pass 共用同一配置）：
+    qwen3.x 默认开思考模式，长上下文回答要 18~27s；关掉后秒级返回。
+    注意：本项目 COT 是"内部核对→最终回答"两段式（显式提示词），不走原生思考通道。"""
+    return ChatOpenAI(
         model=LLM_MODEL,
         api_key=DASHSCOPE_API_KEY,
         base_url=LLM_BASE_URL,
-        # qwen3.x 默认开思考模式，长上下文回答要 18~27s；关掉后秒级返回
         extra_body={"enable_thinking": False},
     )
-    return prompt | llm | StrOutputParser()
+
+
+def _build_chain(with_analysis: bool = False):
+    """LCEL 链: prompt → llm → string（提示词在 src/prompts/answer.yaml）。
+
+    with_analysis=True 时用 user_template_with_analysis（两段式 COT 的 pass 2，
+    需额外传入 {analysis}）；False 用原 user_template（关开关时与现状逐字节一致）。
+    """
+    template = (
+        _ANSWER_PROMPTS["user_template_with_analysis"]
+        if with_analysis else _ANSWER_PROMPTS["user_template"]
+    )
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", _ANSWER_PROMPTS["system"]),
+        ("user", template),
+    ])
+    return prompt | _make_llm() | StrOutputParser()
+
+
+def _run_analysis(context: str, question: str) -> str:
+    """两段式 COT 的 pass 1：让模型对着背景知识产出内部核对（证据对号/缺口/矛盾），
+    不写面向游客的回答。返回核对要点文本，随后作为 {analysis} 喂给 pass 2。"""
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", _ANALYZE_PROMPTS["system"]),
+        ("user", _ANALYZE_PROMPTS["user_template"]),
+    ])
+    return (prompt | _make_llm() | StrOutputParser()).invoke({
+        "context": context,
+        "question": question,
+    })
 
 
 def _build_context(text_results: list) -> str:
@@ -191,6 +220,7 @@ def _final_result(answer: str, state: dict) -> dict:
         "matched_image": state["matched_image"],
         "matched_video": state["matched_video"],
         "intent": state.get("intent"),       # classify_intent 的完整结果（含 source/rewritten_query）
+        "analysis": state.get("analysis", ""),  # 两段式 COT 的内部核对（关开关/兜底/寒暄为空）
     }
 
 
@@ -238,10 +268,17 @@ def rag_pipeline(query: str, vectorstore: FAISS, bm25_retriever, history: list |
     else:
         # 多轮时用改写后的完整问句（子问题"；"连接）；单轮保持原句（行为零漂移）
         question = (intent.get("rewritten_query") or query) if history else query
-        answer = _build_chain().invoke({
-            "context": _build_context(state["text_results"]),
-            "question": question,
-        })
+        context = _build_context(state["text_results"])
+        if ANSWER_COT_ENABLED:
+            # 两段式 COT：先内部核对（pass 1），再据核对结果生成话术（pass 2）
+            analysis = _run_analysis(context, question)
+            state["analysis"] = analysis
+            answer = _build_chain(with_analysis=True).invoke({
+                "context": context, "analysis": analysis, "question": question,
+            })
+        else:
+            state["analysis"] = ""
+            answer = _build_chain().invoke({"context": context, "question": question})
     answer = _append_media(answer, state["matched_image"], state["matched_video"])
     return _final_result(answer, state)
 
@@ -274,11 +311,19 @@ def rag_pipeline_stream(query: str, vectorstore: FAISS, bm25_retriever, history:
         yield {"type": "delta", "text": answer}
     else:
         question = (intent.get("rewritten_query") or query) if history else query
+        context = _build_context(state["text_results"])
+        if ANSWER_COT_ENABLED:
+            # 两段式 COT：pass 1 内部核对是阻塞调用，结束后才流式产出 pass 2 回答
+            analysis = _run_analysis(context, question)
+            state["analysis"] = analysis
+            chain = _build_chain(with_analysis=True)
+            inputs = {"context": context, "analysis": analysis, "question": question}
+        else:
+            state["analysis"] = ""
+            chain = _build_chain()
+            inputs = {"context": context, "question": question}
         parts = []
-        for chunk in _build_chain().stream({
-            "context": _build_context(state["text_results"]),
-            "question": question,
-        }):
+        for chunk in chain.stream(inputs):
             parts.append(chunk)
             yield {"type": "delta", "text": chunk}
         answer = "".join(parts)
@@ -304,6 +349,10 @@ def rag_ask(query: str, vectorstore: FAISS, bm25_retriever, history: list | None
     print(f"[意图] {it.get('intent', '?')}（{it.get('source', '?')}）{extra}")
     if r["results"]:  # 寒暄类没有检索结果，不打印空表
         print_retrieval_log(r["results"], TOP_K)
+    if r.get("analysis"):  # 两段式 COT 的 pass 1 核对结果（调试/A-B 用，缩进展示）
+        print("[内部核对]")
+        for line in r["analysis"].splitlines():
+            print(f"  {line}")
     return r["answer"]
 
 

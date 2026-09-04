@@ -23,7 +23,7 @@ export MINERU_API_KEY=xxx
 # Build the FAISS + BM25 indexes from the knowledge base
 .venv/bin/python src/build_index.py
 
-# Run interactive query/RAG pipeline (输入 quit 退出)
+# Run interactive query/RAG pipeline (输入 quit 退出；export ANSWER_COT=1 开启回答段两段式 COT)
 .venv/bin/python src/query.py
 
 # Run evaluation (intent accuracy + hit@k / MRR + composite/multi-turn/media hits + OOD gating;
@@ -47,7 +47,8 @@ src/
 ├── config.py              # 统一配置（路径、模型、chunk参数、关键词、混合检索/多轮参数）
 ├── prompts/               # 提示词集中管理（YAML，prompt_loader 加载，进程内缓存需重启生效）
 │   ├── intent.yaml         # 意图识别：system + few-shot + 多轮 history 模板
-│   └── answer.yaml         # 回答生成：system + user 模板
+│   ├── answer.yaml         # 回答生成：system + user 模板 + 两段式 COT 变体（with_analysis）
+│   └── analyze.yaml        # 两段式 COT pass 1：内部核对（证据对号/缺口/矛盾，不写最终回答）
 ├── embeddings.py           # DashScopeMultiModalEmbeddings（LangChain Embeddings + 图片/视频扩展）
 ├── loaders.py              # 文档解析器（.docx/.doc/.pdf/.pptx/.md → 纯文本）
 ├── retriever.py            # BM25 检索器 + RRF 融合 + rerank 重排 + 媒体类型过滤召回
@@ -79,7 +80,7 @@ disney_index/                # FAISS (index.faiss/index.pkl) + BM25 (bm25_index.
 1. **Per-sub-query retrieval** in `_retrieve`: each sub-question runs embed → `hybrid_search` → `rerank_results` independently. Single sub-query = exact legacy behavior (`TOP_K` seats, whole-query gate). Multiple sub-queries = `SUBQUERY_TOP_K` (3) seats each, per-sub relevance floor (chunks below `RERANK_RELEVANCE_THRESHOLD` don't take seats, so an off-domain sub-question like 天气 can't pollute context), round-robin merge (`1a,2a,1b,2b,...`) with chunk-level dedup capped at `MAX_CONTEXT_CHUNKS` (6) so no sub-question is starved. Gate for multi = merged context empty; a compound with one in-domain + one OOD part still answers the in-domain half. `rerank_results` re-orders the top `RERANK_CANDIDATES` text candidates with DashScope `gte-rerank-v2` (cross-encoder; the account has no access to legacy `gte-rerank` — 403). Rerank failure degrades gracefully to RRF order. Single-query gate: best rerank score below `RERANK_RELEVANCE_THRESHOLD` (0.15; calibrated on this KB — 30 in-domain queries scored [0.20, 0.92], 8 out-of-domain [0.006, 0.12]) or no text candidates → short-circuits to `NO_CONTEXT_ANSWER` **without calling the LLM** (media matches still appended; result carries `gated: True`; no gating when rerank is unavailable). → `print_retrieval_log`.
 2. Top text chunks become LLM context (each tagged `关于: <sub-question>` when multi; system prompt rule 4 tells the LLM to answer each sub-question separately and admit missing knowledge per sub-question); media handled separately:
    - Media match runs a separate type-filtered FAISS search (`search_media`) over the whole index, **embedded from the media sub-question's own query** (not the blended original), gated by **raw FAISS L2 distance < `MEDIA_DISTANCE_THRESHOLD` (3.0)** — cross-modal distances (~1.5) are systematically larger than text-text (~0.55), so media can never appear in the text-dominated hybrid Top-K and must not be filtered out of `hybrid_search` results. Matched media is appended to the answer as file path / video URL.
-3. LCEL chain: `ChatPromptTemplate | ChatOpenAI | StrOutputParser`. `ChatOpenAI` uses DashScope's OpenAI-compatible endpoint (`LLM_MODEL`, currently `qwen3.8-flash`) with `enable_thinking=False` — qwen3.x thinking mode adds 4~13s of reasoning tokens; both LLM calls in the pipeline (intent + answer) have it disabled. `rag_pipeline` is the blocking path (CLI, `/api/chat`); `rag_pipeline_stream` is a generator yielding `meta`/`delta`/`done` events for the NDJSON stream endpoint `/api/chat/stream` (web frontend types the answer progressively). Both share `_retrieve`/`_build_chain`/`_append_media`.
+3. LCEL chain: `ChatPromptTemplate | ChatOpenAI | StrOutputParser`. `ChatOpenAI` uses DashScope's OpenAI-compatible endpoint (`LLM_MODEL`, currently `qwen3.8-flash`) with `enable_thinking=False` — qwen3.x thinking mode adds 4~13s of reasoning tokens; both LLM calls in the pipeline (intent + answer) have it disabled. `rag_pipeline` is the blocking path (CLI, `/api/chat`); `rag_pipeline_stream` is a generator yielding `meta`/`delta`/`done` events for the NDJSON stream endpoint `/api/chat/stream` (web frontend types the answer progressively). Both share `_retrieve`/`_build_chain`/`_append_media`. **Optional two-pass COT** (default off; `config.ANSWER_COT_ENABLED`, env `ANSWER_COT=1`): the answer stage first runs an explicit 内部核对 pass (`analyze.yaml`, `_run_analysis`) over the same context (evidence per sub-question / gaps / contradictions — not customer-facing), then answers with the analysis embedded via `answer.yaml`'s `user_template_with_analysis`; no vendor native-thinking channel is used. The result carries `analysis` (CLI prints it indented; the web retrieval panel shows it in a collapsible `🧠 内部核对` block). It never enters the answer bubble or history.
 
 ### Multi-modal ingestion (build_index.py)
 

@@ -148,6 +148,7 @@ def _chat_payload(query: str, r: dict, sid: str = "") -> dict:
         "gated": r.get("gated", False),  # True=触发相关性兜底（未调 LLM，直接返回标准话术）
         "intent": intent,                # knowledge / image / video / chitchat
         "rewritten_query": (r.get("intent") or {}).get("rewritten_query") or "",  # 多轮改写/规范化后的完整问句
+        "analysis": r.get("analysis", ""),  # 两段式 COT 的 pass 1 内部核对（未开/兜底/寒暄为空）
         "session_id": sid,               # 本轮所用会话（调试/透明用；前端凭 cookie 自动续接）
         "summary": summary,
         "media": {
