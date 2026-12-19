@@ -20,7 +20,9 @@ if not DASHSCOPE_API_KEY:
 # 路径（相对于 src/ 的上级目录，即项目根目录）
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_DIR = os.path.dirname(_SRC_DIR)
-DOCS_DIR = os.path.join(_PROJECT_DIR, "迪士尼RAG知识库（完整）")
+DOCS_DIR = os.getenv("DOCS_DIR") or os.path.join(_PROJECT_DIR, "迪士尼RAG知识库（完整）")
+# 知识库源文件仅供构建索引（build_index.py / mineru_parse.py），查询运行时不读。
+# 目录外置后重建索引时，用 DOCS_DIR 环境变量指向新位置即可。
 INDEX_PATH = os.path.join(_PROJECT_DIR, "disney_index")
 
 # 模型

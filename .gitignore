@@ -7,9 +7,6 @@ __pycache__/
 .venv/
 venv/
 
-# 可重建的索引（运行 src/build_index.py 生成）
-disney_index/
-
 # IDE / 编辑器
 .idea/
 .vscode/
@@ -25,3 +22,7 @@ disney_index/
 # 日志与杂项
 *.log
 .DS_Store
+
+# 会话历史 SQLite 的 WAL 附属文件（运行时不断变化，主 .db 仍保持跟踪）
+disney_history.db-shm
+disney_history.db-wal

@@ -32,6 +32,14 @@ from retriever import BM25Retriever, save_bm25
 
 
 def build_and_save():
+    # 知识库目录缺失（如源文件已外置归档）时立刻拒绝：
+    # 否则 os.walk 空转 → 建出空索引覆盖现有 disney_index/，毁掉可直接使用的检索。
+    if not os.path.isdir(DOCS_DIR):
+        raise SystemExit(
+            f"知识库目录不存在: {DOCS_DIR}\n"
+            "查询运行不依赖源文件，仅重建索引时需要；"
+            "若已外置，请用环境变量指定，如: DOCS_DIR=/path/to/迪士尼RAG知识库（完整） python src/build_index.py"
+        )
     print("\n--- 构建多模态知识库（LangChain版） ---")
     print(f"知识库目录: {DOCS_DIR}")
     print(f"切分: chunk_size={CHUNK_SIZE}, overlap={CHUNK_OVERLAP}")
