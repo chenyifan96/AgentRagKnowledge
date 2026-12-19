@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""意图识别 — qwen3.7-flash 单次 LLM 调用输出结构化 JSON，失败降级关键词表
+"""意图识别 — 轻量 LLM（config.INTENT_MODEL）单次调用输出结构化 JSON，失败降级关键词表
 
 标签集（4 类，对应 query.py 的下游路由）:
     knowledge  知识咨询 → 完整 RAG 链路（不带媒体检索）
@@ -36,7 +36,7 @@ from langchain_openai import ChatOpenAI
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from config import (
-    DASHSCOPE_API_KEY,
+    DASHSCOPE_TOKEN_PLAN_API_KEY,
     LLM_BASE_URL,
     INTENT_MODEL,
     INTENT_TIMEOUT,
@@ -71,7 +71,7 @@ def _get_llm() -> ChatOpenAI:
     if _llm is None:
         _llm = ChatOpenAI(
             model=INTENT_MODEL,
-            api_key=DASHSCOPE_API_KEY,
+            api_key=DASHSCOPE_TOKEN_PLAN_API_KEY,
             base_url=LLM_BASE_URL,
             temperature=0,
             timeout=INTENT_TIMEOUT,

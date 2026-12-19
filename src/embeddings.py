@@ -20,6 +20,7 @@ from config import (
     MAX_RETRIES,
 )
 
+# 通用端点 + 普通百炼密钥（Token Plan 网关没有 embedding 模型）
 dashscope.api_key = DASHSCOPE_API_KEY
 
 

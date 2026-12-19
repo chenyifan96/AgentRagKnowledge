@@ -35,8 +35,9 @@ disney_index/             # 生成的索引（gitignore，运行 build_index.py 
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-# 2. 配置 API Key（必需，config.py 在 import 时检查）
-export DASHSCOPE_API_KEY=sk-xxx
+# 2. 配置 API Key（必需，config.py 在 import 时检查。两套密钥分工，互不相通）
+export DASHSCOPE_TOKEN_PLAN_API_KEY=sk-sp-xxx  # Token Plan 专属：意图识别+回答生成（chat）
+export DASHSCOPE_API_KEY=sk-xxx                # 普通百炼：embedding+rerank（Token Plan 网关无这两类模型）
 
 # 3. 构建索引（首次运行）
 python src/build_index.py
@@ -44,9 +45,24 @@ python src/build_index.py
 # 4. 启动交互查询（输入 quit 退出）
 python src/query.py
 
-# 或者启动 Web 界面（浏览器打开 http://127.0.0.1:8000）
+# 或者启动 Web 界面（浏览器打开 http://127.0.0.1:8081）
 python src/web_app.py
 ```
+
+## 部署（火山云 Serverless 等）
+
+```bash
+# 构建阶段：安装依赖（自动校验 disney_index/ 是否随包上传）
+./build.sh
+
+# 运行阶段：启动 Web（监听 0.0.0.0，端口取平台注入的 PORT，默认 8081）
+./start.sh
+```
+
+部署包需包含：`src/`、`disney_index/`（FAISS+BM25 索引，本地 `src/build_index.py` 生成）、
+`requirements.txt`、`build.sh`、`start.sh`；知识库原始文档目录运行时不需要。
+环境变量在平台侧配置：`DASHSCOPE_TOKEN_PLAN_API_KEY`（chat）、`DASHSCOPE_API_KEY`（embedding/rerank）。
+只读文件系统场景，会话历史 SQLite 自动落到 `/tmp`（可用 `HISTORY_DB_PATH` 覆盖）。
 
 ## Web 界面
 

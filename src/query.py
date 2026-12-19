@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from config import (
     ANSWER_COT_ENABLED,
-    DASHSCOPE_API_KEY,
+    DASHSCOPE_TOKEN_PLAN_API_KEY,
     INDEX_PATH,
     LLM_MODEL,
     LLM_BASE_URL,
@@ -151,7 +151,7 @@ def _make_llm() -> ChatOpenAI:
     注意：本项目 COT 是"内部核对→最终回答"两段式（显式提示词），不走原生思考通道。"""
     return ChatOpenAI(
         model=LLM_MODEL,
-        api_key=DASHSCOPE_API_KEY,
+        api_key=DASHSCOPE_TOKEN_PLAN_API_KEY,
         base_url=LLM_BASE_URL,
         extra_body={"enable_thinking": False},
     )

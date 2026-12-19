@@ -3,10 +3,19 @@
 
 import os
 
-# API 配置
+# API 配置 — 两套密钥分工（Token Plan 与普通百炼的 Key/端点互不相通，2026-12 实测）：
+# - DASHSCOPE_TOKEN_PLAN_API_KEY（sk-sp-…）：Token Plan 专属密钥，走专属网关
+#   （下方 LLM_BASE_URL）。该网关只有生成类模型（chat/音频/图像/视频），
+#   供意图识别与回答生成两个 LLM 调用使用，抵扣套餐 Credits。
+# - DASHSCOPE_API_KEY（sk-…）：普通百炼密钥，走通用端点。Token Plan 网关
+#   没有 embedding/rerank 模型（/models 列表实测），向量与精排仍走这里。
+#   旧账号欠费时通用端点报 Arrearage，充值后恢复。
+DASHSCOPE_TOKEN_PLAN_API_KEY = os.getenv("DASHSCOPE_TOKEN_PLAN_API_KEY")
+if not DASHSCOPE_TOKEN_PLAN_API_KEY:
+    raise ValueError("请设置 'DASHSCOPE_TOKEN_PLAN_API_KEY' 环境变量")
 DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY")
 if not DASHSCOPE_API_KEY:
-    raise ValueError("请设置 'DASHSCOPE_API_KEY' 环境变量")
+    raise ValueError("请设置 'DASHSCOPE_API_KEY' 环境变量（embedding/rerank 使用）")
 
 # 路径（相对于 src/ 的上级目录，即项目根目录）
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -15,9 +24,14 @@ DOCS_DIR = os.path.join(_PROJECT_DIR, "迪士尼RAG知识库（完整）")
 INDEX_PATH = os.path.join(_PROJECT_DIR, "disney_index")
 
 # 模型
-MULTIMODAL_EMBEDDING_MODEL = "tongyi-embedding-vision-plus"
-LLM_MODEL = "qwen3.8-flash"  # qwen3.7-plus 免费额度已耗尽（403 FreeTierOnly）
-LLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+MULTIMODAL_EMBEDDING_MODEL = "tongyi-embedding-vision-plus"  # 通用端点（Token Plan 无 embedding 模型）
+LLM_MODEL = "qwen3.8-flash"  # Token Plan 网关可用（/models 实测）
+# Token Plan 专属 OpenAI 兼容网关（sk-sp- 密钥只在专属域名生效，
+# 打通用 dashscope.aliyuncs.com 会 401 Invalid API-key）
+LLM_BASE_URL = os.getenv(
+    "TOKEN_PLAN_BASE_URL",
+    "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+)
 
 # 两段式 COT（内部核对→最终回答，见 query.py）：默认关保持现状，试 export ANSWER_COT=1。
 # 回答生成段先让模型产出"证据核对"再生成面向游客的话术；意图识别始终
@@ -52,10 +66,10 @@ VIDEO_KNOWLEDGE = [
 # 意图识别（见 src/intent.py）：query 顶部一次轻量 LLM 调用，
 # 四分类 knowledge/image/video/chitchat + 查询规范化；chitchat 直接回应，
 # 跳过检索与主 LLM。失败/超时自动降级回下方关键词表（即旧版行为）。
-# 2026-08 实测：qwen-flash/turbo/plus 老档位免费额度已耗尽（403），
-# qwen3.7-flash 可用；qwen3.x 系列默认开思考模式（单次 4~11s），
-# intent.py 里已用 enable_thinking=False 关掉（~1s）。
-INTENT_MODEL = "qwen3.7-flash"
+# Token Plan 网关模型列表没有 qwen3.7-flash（2026-12 /models 实测），
+# 改用 qwen3.6-flash（意图 JSON 输出干净；qwen3.x 系列默认开思考模式，
+# intent.py 已用 enable_thinking=False 关掉，单次 ~1s）。
+INTENT_MODEL = "qwen3.6-flash"
 INTENT_ENABLED = True   # False 时完全回退关键词判定（旧行为）
 INTENT_TIMEOUT = 8      # 秒：超时即降级，避免拖慢问答主链路
 
@@ -74,7 +88,8 @@ HISTORY_MAX_MESSAGES = 6
 
 # Web 端会话历史持久化（src/history_store.py，SQLite）：会话由 httpOnly
 # cookie 标识，历史只含服务端自己记录的轮次（客户端无法伪造注入）。
-HISTORY_DB_PATH = os.path.join(_PROJECT_DIR, "disney_history.db")
+HISTORY_DB_PATH = os.getenv("HISTORY_DB_PATH") or os.path.join(_PROJECT_DIR, "disney_history.db")
+# Serverless 只读文件系统时由 start.sh 指到可写目录（如 /tmp），代码无需感知
 HISTORY_TTL_HOURS = 48          # 会话过期清理（服务启动时执行）
 HISTORY_STORE_PER_SESSION = 100 # 每会话最多保留的消息条数（防无界增长）
 

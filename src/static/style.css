@@ -104,6 +104,45 @@ body {
 
 .bubble a { color: var(--magic-blue); }
 
+/* ---------- 提示问题（欢迎气泡内的快捷提问） ---------- */
+
+.suggestions {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.suggestions-title {
+  font-size: 12.5px;
+  color: var(--text-light);
+  margin-bottom: 8px;
+}
+
+.suggestion-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chip {
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: #f7f5fc;
+  color: var(--text);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s, transform 0.1s;
+}
+
+.chip:hover {
+  border-color: var(--magic-blue);
+  background: #eef3fc;
+  color: var(--magic-blue);
+}
+
+.chip:active { transform: scale(0.97); }
+
 .media-tag {
   display: inline-block;
   padding: 1px 8px;

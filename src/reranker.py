@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from config import DASHSCOPE_API_KEY, RERANK_MODEL, MAX_RETRIES
 
+# 通用端点 + 普通百炼密钥（Token Plan 网关没有 rerank 模型）
 dashscope.api_key = DASHSCOPE_API_KEY
 
 

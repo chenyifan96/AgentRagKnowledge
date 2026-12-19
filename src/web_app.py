@@ -4,7 +4,7 @@
 
 启动方式（任选其一）:
     python src/web_app.py
-    cd src && uvicorn web_app:app --port 8000
+    cd src && uvicorn web_app:app --port 8081
 
 端点:
     GET  /api/health          启动自检（索引条目数）
@@ -264,4 +264,6 @@ app.mount("/", StaticFiles(directory=_STATIC_DIR, html=True), name="static")
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    # Serverless/容器部署：平台注入 PORT，且网关只转发监听 0.0.0.0 的服务；
+    # 本地不设环境变量时同样默认 0.0.0.0:8081（本机仍可用 127.0.0.1 访问）
+    uvicorn.run(app, host=os.getenv("HOST", "0.0.0.0"), port=int(os.getenv("PORT", "8081")))

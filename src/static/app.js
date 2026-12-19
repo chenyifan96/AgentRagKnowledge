@@ -9,6 +9,9 @@ const newChatBtn = document.getElementById('new-chat-btn');
 
 let busy = false;
 
+// 欢迎页（含提示问题条）以 index.html 初始内容为唯一来源，「新对话」直接复用
+const WELCOME_HTML = chatEl.innerHTML;
+
 // ---------- 工具 ----------
 
 function addMsg(role, html) {
@@ -189,14 +192,16 @@ async function send() {
 newChatBtn.addEventListener('click', async () => {
   if (busy) return;
   try { await fetch('/api/session/reset', { method: 'POST' }); } catch { /* 失败也先清界面 */ }
-  chatEl.innerHTML = `
-    <div class="msg assistant">
-      <div class="bubble">
-        你好！我是迪士尼客服助手 ✨ 关于乐园项目、门票、酒店、餐饮、应急处理等问题都可以问我。
-        回答下方的「检索详情」可以看到每条知识来自 FAISS 向量检索还是 BM25 关键词检索。
-      </div>
-    </div>`;
+  chatEl.innerHTML = WELCOME_HTML;
   inputEl.focus();
+});
+
+// 提示问题：点击即发送（事件委托挂在 chatEl 上，「新对话」重建的提示条同样生效）
+chatEl.addEventListener('click', e => {
+  const chip = e.target.closest('.chip');
+  if (!chip || busy) return;
+  inputEl.value = chip.dataset.q;
+  send();
 });
 
 sendBtn.addEventListener('click', send);
