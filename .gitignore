@@ -26,3 +26,6 @@ venv/
 # 会话历史 SQLite 的 WAL 附属文件（运行时不断变化，主 .db 仍保持跟踪）
 disney_history.db-shm
 disney_history.db-wal
+
+# pip --target 依赖目录（build.sh 生成）
+.pylibs/

@@ -1,35 +1,25 @@
 #!/usr/bin/env bash
 # build.sh — 依赖安装（火山云 Serverless 构建阶段执行；本地亦可使用）
 #
-# 做三件事：
-#   1. 安装 requirements.txt（优先创建项目 venv；环境不支持 venv 时退回系统 pip）
-#   2. 校验关键依赖可导入
-#   3. 检查 disney_index/ 索引是否随包携带（索引不在此构建——嵌入调用花钱且慢，
-#      应在本地 src/build_index.py 生成后随代码包一起上传）
-#
-# API 密钥不在 build 阶段校验，由运行环境变量注入（见 start.sh）。
+# 统一用 pip --target 装到代码目录下的 .pylibs/，不建 venv、不碰系统/用户目录——
+# Serverless 平台（如 vefaas）以 nobody 用户在受限环境构建，venv 与 user site
+# 都可能出现"pip 装完、解释器看不见"的错位。校验与 start.sh 运行时通过
+# PYTHONPATH 挂载同一目录，保证所见即所装。
+# 索引不在此构建（嵌入调用花钱且慢），disney_index/ 需随代码包上传。
 set -euo pipefail
 cd "$(dirname "$0")"
 
 PY="${PYTHON:-python3}"
 command -v "$PY" >/dev/null 2>&1 || PY=python
+LIBDIR="${PYLIBS_DIR:-.pylibs}"
 
-# 优先 venv；venv 模块缺失/只读文件系统等场景退回系统 pip（半截 venv 一并清掉）
-if "$PY" -m venv .venv 2>/dev/null && [ -x .venv/bin/pip ]; then
-  PIP=(".venv/bin/pip")
-  PYBIN=".venv/bin/python"
-  echo "[build] 使用项目 venv (.venv)"
-else
-  rm -rf .venv
-  PIP=("$PY" "-m" "pip")
-  PYBIN="$PY"
-  echo "[build] venv 不可用，退回系统 pip"
-fi
+echo "[build] 安装依赖到 $LIBDIR/（解释器: $($PY -V 2>&1)）"
+# PyPI 直连慢/卡时可在控制台配环境变量换镜像（pip 原生识别）：
+#   PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+"$PY" -m pip install --target "$LIBDIR" -r requirements.txt
 
-"${PIP[@]}" install --upgrade pip
-"${PIP[@]}" install -r requirements.txt
-
-"$PYBIN" - <<'EOF'
+echo "[build] 校验（与运行时同方式: PYTHONPATH=$LIBDIR）"
+PYTHONPATH="$LIBDIR" "$PY" - <<'EOF'
 import fastapi, uvicorn, faiss, numpy, jieba, rank_bm25, langchain, dashscope  # noqa: F401
 print("[build] 依赖校验通过 ✓")
 EOF
